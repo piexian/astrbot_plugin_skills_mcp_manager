@@ -3,11 +3,28 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'plans/**'
+      - 'LICENSE'
+      - '.gitignore'
   pull_request:
     branches: [master, main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'plans/**'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -30,9 +47,10 @@ jobs:
       - name: Run ruff lint
         run: ruff check .
 
-  typecheck:
-    name: Type Check
+  tests:
+    name: Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -41,9 +59,12 @@ jobs:
         with:
           python-version: "3.10"
 
+      # 测试里的 astrbot 集成用例直接 import astrbot 模块，需要宿主依赖。
       - name: Install dependencies
-        run: pip install pyright
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt "astrbot==4.29.4" pytest pytest-asyncio
 
-      - name: Run pyright
-        run: pyright --verifytypes astrbot_plugin_skills_mcp_manager || true
-        continue-on-error: true
+      # 公开网络下载检查默认跳过，只有 SKILL_SOURCES_LIVE=1 时才运行。
+      - name: Run offline unit tests
+        run: python -m pytest tests -q
