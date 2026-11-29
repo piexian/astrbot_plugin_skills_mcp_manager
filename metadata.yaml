@@ -5,6 +5,7 @@ description: 为astrbot提供函数工具和指令来管理 AstrBot Skills 和 M
 short_desc: Skills & MCP 管理工具
 author: piexian
 repo: https://github.com/piexian/astrbot_plugin_skills_mcp_manager
+social_link: https://plugins.eloina.cn/author/piexian
 
 support_platforms: []
 
