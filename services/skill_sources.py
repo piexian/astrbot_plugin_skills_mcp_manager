@@ -208,7 +208,7 @@ class SkillSources:
                 return await asyncio.wait_for(
                     self._resolve(client, url, selection), timeout=75
                 )
-            except (asyncio.TimeoutError, aiohttp.ClientError):
+            except (TimeoutError, aiohttp.ClientError):
                 raise SourceError("来源下载失败或超时，未安装 Skill。") from None
 
     async def _resolve(self, client, url, selection):

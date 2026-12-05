@@ -22,6 +22,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
 from ..services.scan_review import ScanReview
 from ..services.skill_install import SkillInstallService, failed_result
+from .utils import admin_permission_error
 
 _SKILL_NAME_RE = re.compile(r"^[\w.-]+$")
 
@@ -32,20 +33,6 @@ _REFRESH_HINT = (
 
 class SkillZipPathError(RuntimeError):
     """Raised when a ZIP path cannot be resolved from local or sandbox storage."""
-
-
-def _ensure_admin(context: ContextWrapper[AstrAgentContext]) -> str | None:
-    """Return an error JSON string if the user is not admin, else None."""
-    if context.context.event.role != "admin":
-        sender = context.context.event.get_sender_id()
-        return json.dumps(
-            {
-                "ok": False,
-                "error": f"权限不足。用户 {sender} 不是管理员。请在管理面板配置管理员。",
-            },
-            ensure_ascii=False,
-        )
-    return None
 
 
 def _validate_skill_name(name: str) -> str | None:
@@ -350,7 +337,7 @@ class ListSkillsTool(FunctionTool):
 
     name: str = "list_skills"
     description: str = (
-        "列出所有可用的 Skills，分别返回全局 Skills（本地安装、沙盒预置）、"
+        "列出管理清单中的 Skills（包括禁用项），分别返回全局 Skills（本地安装、沙盒预置）、"
         "插件级 Skills（由插件提供，全局可用但只读）与当前会话工作区 Skills"
         "（仅当前会话 local 运行时生效，不可全局加载）。无需管理员权限。"
     )
@@ -500,8 +487,8 @@ class EnableSkillTool(FunctionTool):
         skill_name: str = "",
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if err := _validate_skill_name(skill_name):
             return err
         mgr = _get_skill_manager()
@@ -556,8 +543,8 @@ class DisableSkillTool(FunctionTool):
         skill_name: str = "",
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if err := _validate_skill_name(skill_name):
             return err
         mgr = _get_skill_manager()
@@ -618,8 +605,8 @@ class DeleteSkillTool(FunctionTool):
         confirm: bool = False,
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if not confirm:
             return _err("请将 confirm 参数设为 true 以确认删除操作。")
         if err := _validate_skill_name(skill_name):
@@ -687,9 +674,9 @@ class InstallSkillTool(FunctionTool):
         skill_name_hint: str = "",
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
+        if err := admin_permission_error(context):
             return json.dumps(
-                failed_result(json.loads(err)["error"], code="permission_denied"),
+                failed_result(err, code="permission_denied"),
                 ensure_ascii=False,
             )
         if not zip_path:
@@ -773,9 +760,9 @@ class UpdateSkillFromZipTool(FunctionTool):
         confirm: bool = False,
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
+        if err := admin_permission_error(context):
             return json.dumps(
-                failed_result(json.loads(err)["error"], code="permission_denied"),
+                failed_result(err, code="permission_denied"),
                 ensure_ascii=False,
             )
         if not confirm:

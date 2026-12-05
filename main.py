@@ -5,6 +5,7 @@ Provides LLM tool interfaces and user commands for managing AstrBot Skills and M
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -12,9 +13,12 @@ import shlex
 import tempfile
 import time
 import zipfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from astrbot.api import AstrBotConfig, logger, star
+from astrbot.api.agents import AgentPermissions
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.core.skills.skill_manager import SkillManager
 from astrbot.core.utils.session_waiter import (
@@ -56,13 +60,20 @@ from .tools.utils import mask_sensitive
 
 _SKILL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MCP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_MCP_CONFIG_TIMEOUT = 60
 
 
-class _SkillSessionFilter(SessionFilter):
+class _ManagementSessionFilter(SessionFilter):
+    def __init__(self, origin: AstrMessageEvent) -> None:
+        self.session_id = self.filter(origin)
+
     def filter(self, event: AstrMessageEvent) -> str:
         return json.dumps(
-            ["skills_mcp_install", event.unified_msg_origin, event.get_sender_id()]
+            ["skills_mcp_manager", event.unified_msg_origin, event.get_sender_id()]
         )
+
+    def matches(self, event: AstrMessageEvent) -> bool:
+        return self.filter(event) == self.session_id
 
 
 def _skill_link_arguments(*args):
@@ -89,7 +100,7 @@ class Main(star.Star):
         self.skill_sources = SkillSources(
             config.get("skill_github_token", ""), config.get("skillhub_api_key", "")
         )
-        self._active_skill_sessions = set()
+        self._active_management_sessions: set[str] = set()
         review_language = config.get("skill_review_language", "简体中文")
         self.scan_delivery = ScanDelivery(self, language=review_language)
         self.scan_review = ScanReview(
@@ -153,9 +164,10 @@ class Main(star.Star):
         file_path = None
         prepared = None
         try:
-            if event.role != "admin":
+            if not AgentPermissions.from_event(event).is_admin:
                 result = failed_result(
-                    "只有管理员可以安装或更新 Skill。", code="permission_denied"
+                    "本条消息无管理员权限，不能安装或更新 Skill。",
+                    code="permission_denied",
                 )
             else:
                 mgr = SkillManager()
@@ -199,9 +211,10 @@ class Main(star.Star):
     ):
         prepared = None
         try:
-            if event.role != "admin":
+            if not AgentPermissions.from_event(event).is_admin:
                 result = failed_result(
-                    "只有管理员可以安装或更新 Skill。", code="permission_denied"
+                    "本条消息无管理员权限，不能安装或更新 Skill。",
+                    code="permission_denied",
                 )
             else:
                 mgr = SkillManager()
@@ -706,6 +719,39 @@ class Main(star.Star):
             event, skill_name=name, force=forced, source=source, selection=selection
         )
 
+    @asynccontextmanager
+    async def _management_session(
+        self, origin: AstrMessageEvent
+    ) -> AsyncIterator[_ManagementSessionFilter | None]:
+        if not origin.get_sender_id():
+            await origin.send(origin.plain_result("无法识别发起人，不能开始管理会话。"))
+            origin.stop_event()
+            yield None
+            return
+
+        if not AgentPermissions.from_event(origin).is_admin:
+            await origin.send(
+                origin.plain_result("本条消息无管理员权限，不能开始管理会话。")
+            )
+            origin.stop_event()
+            yield None
+            return
+
+        session_filter = _ManagementSessionFilter(origin)
+        key = session_filter.session_id
+        if key in self._active_management_sessions:
+            await origin.send(origin.plain_result("已有管理任务，请先完成当前任务。"))
+            origin.stop_event()
+            yield None
+            return
+
+        self._active_management_sessions.add(key)
+        try:
+            yield session_filter
+        finally:
+            self._active_management_sessions.discard(key)
+            origin.stop_event()
+
     async def _skill_upload_session(
         self,
         origin: AstrMessageEvent,
@@ -715,28 +761,22 @@ class Main(star.Star):
         source: str = "",
         selection: str = "",
     ) -> None:
-        key = (origin.unified_msg_origin, origin.get_sender_id())
-        if key in self._active_skill_sessions:
-            await origin.send(
-                origin.plain_result("已有 Skill 安装或更新任务，请先完成当前任务。")
-            )
-            origin.stop_event()
-            return
-        self._active_skill_sessions.add(key)
-        try:
+        async with self._management_session(origin) as session_filter:
+            if session_filter is None:
+                return
             await self._run_skill_upload_session(
                 origin,
+                session_filter,
                 skill_name=skill_name,
                 force=force,
                 source=source,
                 selection=selection,
             )
-        finally:
-            self._active_skill_sessions.discard(key)
 
     async def _run_skill_upload_session(
         self,
         origin: AstrMessageEvent,
+        session_filter: _ManagementSessionFilter,
         *,
         skill_name: str = "",
         force: bool = False,
@@ -750,8 +790,6 @@ class Main(star.Star):
         deadline = 0.0
         confirmed = False
         confirmation_event = origin
-        sender = origin.get_sender_id()
-        umo = origin.unified_msg_origin
         confirm_word = confirmation_word(self.scan_review.language)
 
         def discard():
@@ -779,9 +817,9 @@ class Main(star.Star):
             controller: SessionController, event: AstrMessageEvent
         ) -> None:
             nonlocal phase, deadline, confirmed, confirmation_event
-            if event.get_sender_id() != sender or event.unified_msg_origin != umo:
+            if not session_filter.matches(event):
                 return
-            if event.role != "admin":
+            if not AgentPermissions.from_event(event).is_admin:
                 await event.send(event.plain_result("管理员权限已失效，取消安装。"))
                 controller.stop()
                 return
@@ -924,7 +962,7 @@ class Main(star.Star):
                 await confirmation_prompt(origin)
                 phase = "confirm"
                 deadline = time.monotonic() + self.skill_confirm_timeout
-            await waiter(origin, session_filter=_SkillSessionFilter())
+            await waiter(origin, session_filter=session_filter)
             if confirmed:
                 for candidate in pending:
                     result = await self.skill_installer.commit(candidate)
@@ -945,7 +983,6 @@ class Main(star.Star):
             )
         finally:
             discard()
-            origin.stop_event()
 
     # ==================== MCP Command Group ====================
 
@@ -1192,6 +1229,77 @@ class Main(star.Star):
 
         event.set_result(MessageEventResult().message("\n".join(lines)).use_t2i(False))
 
+    @staticmethod
+    async def _collect_mcp_config(
+        origin: AstrMessageEvent, session_filter: _ManagementSessionFilter, prompt: str
+    ) -> dict | None:
+        submission: dict | None = None
+
+        @session_waiter(timeout=_MCP_CONFIG_TIMEOUT)
+        async def collect(
+            controller: SessionController, event: AstrMessageEvent
+        ) -> None:
+            nonlocal submission
+            if not session_filter.matches(event):
+                return
+            if not AgentPermissions.from_event(event).is_admin:
+                await event.send(
+                    event.plain_result("本条回复无管理员权限，操作已取消。")
+                )
+                controller.stop()
+                return
+
+            text = event.message_str.strip()
+            if text.lower() in ("取消", "cancel", "exit", "quit"):
+                await event.send(event.plain_result("操作已取消。"))
+                controller.stop()
+                return
+            try:
+                config = json.loads(text)
+            except json.JSONDecodeError:
+                config = None
+            if not isinstance(config, dict):
+                await event.send(
+                    event.plain_result("[失败] JSON 格式错误，请重新发送配置对象。")
+                )
+                controller.keep(timeout=_MCP_CONFIG_TIMEOUT, reset_timeout=True)
+                return
+
+            submission = config
+            controller.stop()
+
+        async def wait_for_reply() -> bool:
+            try:
+                await collect(origin, session_filter=session_filter)
+            except TimeoutError:
+                return False
+            return True
+
+        async def send_to_origin(text: str) -> None:
+            async with asyncio.timeout(_MCP_CONFIG_TIMEOUT):
+                await origin.send(origin.plain_result(text))
+
+        # AstrBot registers the waiter's filter and session before yielding to delivery.
+        waiter = asyncio.create_task(wait_for_reply())
+        delivery = asyncio.create_task(send_to_origin(prompt))
+        try:
+            done, _ = await asyncio.wait(
+                (waiter, delivery), return_when=asyncio.FIRST_COMPLETED
+            )
+            if delivery in done:
+                delivery.result()
+            reply_in_time = await waiter
+            if submission is not None:
+                await delivery
+        finally:
+            waiter.cancel()
+            delivery.cancel()
+            await asyncio.gather(waiter, delivery, return_exceptions=True)
+
+        if not reply_in_time:
+            await send_to_origin("操作超时，请重新发送命令")
+        return submission
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mcp_group.command("add")
     async def mcp_add(self, event: AstrMessageEvent, name: str = "") -> None:
@@ -1210,28 +1318,18 @@ class Main(star.Star):
             '示例 (stdio):\n{"command": "uv", "args": ["tool", "run", "mcp-server"]}\n\n'
             '示例 (SSE):\n{"url": "https://example.com/mcp/sse", "transport": "sse"}\n\n'
             '示例 (HTTP):\n{"url": "https://example.com/mcp", "transport": "streamable_http"}\n\n'
-            "等待输入（60秒）..."
+            f"请在 {_MCP_CONFIG_TIMEOUT} 秒内回复配置，或发送「取消」。"
+            "只接受发起人在本会话的回复。"
         )
-        event.set_result(MessageEventResult().message(help_text))
 
-        @session_waiter(timeout=60)
-        async def config_waiter(
-            controller: SessionController, event: AstrMessageEvent
-        ) -> None:
-            config_text = event.message_str.strip()
-
-            if config_text.lower() in ("取消", "cancel", "exit", "quit"):
-                await event.send(event.plain_result("已取消"))
-                controller.stop()
+        async with self._management_session(event) as session_filter:
+            if session_filter is None:
                 return
-
-            try:
-                server_config = json.loads(config_text)
-            except json.JSONDecodeError:
-                await event.send(event.plain_result("[失败] JSON 格式错误，请重新发送"))
-                controller.keep(timeout=60, reset_timeout=True)
+            server_config = await self._collect_mcp_config(
+                event, session_filter, help_text
+            )
+            if server_config is None:
                 return
-
             tool_mgr = self.context.get_llm_tool_manager()
 
             # Test connection
@@ -1243,7 +1341,6 @@ class Main(star.Star):
                 await event.send(
                     event.plain_result("[失败] 连接测试失败，请检查配置或查看日志")
                 )
-                controller.stop()
                 return
 
             # Save and enable
@@ -1253,7 +1350,6 @@ class Main(star.Star):
             if not tool_mgr.save_mcp_config(config):
                 logger.error(f"mcp_add: save_mcp_config failed for {name}")
                 await event.send(event.plain_result("[失败] 保存配置失败"))
-                controller.stop()
                 return
 
             try:
@@ -1278,15 +1374,6 @@ class Main(star.Star):
                     event.plain_result("[失败] 启用失败，已回滚配置，请查看日志")
                 )
 
-            controller.stop()
-
-        try:
-            await config_waiter(event)
-        except TimeoutError:
-            event.set_result(MessageEventResult().message("操作超时，请重新发送命令"))
-        finally:
-            event.stop_event()
-
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mcp_group.command("update")
     async def mcp_update(self, event: AstrMessageEvent, name: str = "") -> None:
@@ -1298,44 +1385,23 @@ class Main(star.Star):
             event.set_result(MessageEventResult().message(f"[失败] 无效名称: {name}"))
             return
 
-        tool_mgr = self.context.get_llm_tool_manager()
-        config = tool_mgr.load_mcp_config()
-        servers = config.get("mcpServers", {})
-
-        if name not in servers:
-            event.set_result(
-                MessageEventResult().message(f"[失败] MCP 服务器不存在: {name}")
-            )
-            return
-
-        current_config = servers[name]
-        masked = mask_sensitive(current_config.copy())
-        current_json = json.dumps(masked, ensure_ascii=False, indent=2)
-
-        help_text = (
-            f"更新 MCP 服务器: {name}\n\n"
-            f"当前配置 (敏感信息已隐藏):\n```json\n{current_json}\n```\n\n"
-            "请发送新的配置（JSON 格式），或发送「取消」放弃更新:\n"
-            "等待输入（60秒）..."
-        )
-        event.set_result(MessageEventResult().message(help_text))
-
-        @session_waiter(timeout=60)
-        async def config_waiter(
-            controller: SessionController, event: AstrMessageEvent
-        ) -> None:
-            config_text = event.message_str.strip()
-
-            if config_text.lower() in ("取消", "cancel", "exit", "quit"):
-                await event.send(event.plain_result("已取消更新"))
-                controller.stop()
+        async with self._management_session(event) as session_filter:
+            if session_filter is None:
                 return
-
-            try:
-                new_config = json.loads(config_text)
-            except json.JSONDecodeError:
-                await event.send(event.plain_result("[失败] JSON 格式错误，请重新发送"))
-                controller.keep(timeout=60, reset_timeout=True)
+            tool_mgr = self.context.get_llm_tool_manager()
+            config = tool_mgr.load_mcp_config()
+            servers = config.get("mcpServers", {})
+            if name not in servers:
+                await event.send(event.plain_result(f"[失败] MCP 服务器不存在: {name}"))
+                return
+            current_config = servers[name]
+            prompt = (
+                f"更新 MCP 服务器: {name}\n"
+                f"请在 {_MCP_CONFIG_TIMEOUT} 秒内回复新的 JSON 配置，或发送「取消」。"
+                "只接受发起人在本会话的回复。"
+            )
+            new_config = await self._collect_mcp_config(event, session_filter, prompt)
+            if new_config is None:
                 return
 
             # Preserve active if not specified
@@ -1351,7 +1417,6 @@ class Main(star.Star):
                 await event.send(
                     event.plain_result("[失败] 连接测试失败，请检查配置或查看日志")
                 )
-                controller.stop()
                 return
 
             # Disable old if running
@@ -1375,7 +1440,6 @@ class Main(star.Star):
                             "[失败] 保存配置失败，且回滚也未成功，请手动检查配置文件"
                         )
                     )
-                    controller.stop()
                     return
                 if was_running:
                     try:
@@ -1385,7 +1449,6 @@ class Main(star.Star):
                     except Exception:
                         logger.warning("MCP recovery failed", exc_info=True)
                 await event.send(event.plain_result("[失败] 保存配置失败，已回滚"))
-                controller.stop()
                 return
 
             # Re-enable if active
@@ -1403,7 +1466,6 @@ class Main(star.Star):
                                 "[失败] 启用新配置失败，且回滚也未成功，请手动检查配置文件"
                             )
                         )
-                        controller.stop()
                         return
                     if was_running:
                         try:
@@ -1417,7 +1479,6 @@ class Main(star.Star):
                             "[失败] 启用新配置失败，已回滚旧配置，请查看日志"
                         )
                     )
-                    controller.stop()
                     return
 
             await event.send(
@@ -1426,11 +1487,3 @@ class Main(star.Star):
                     "提示: 变更将在下一次对话生效"
                 )
             )
-            controller.stop()
-
-        try:
-            await config_waiter(event)
-        except TimeoutError:
-            event.set_result(MessageEventResult().message("操作超时，请重新发送命令"))
-        finally:
-            event.stop_event()

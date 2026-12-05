@@ -9,7 +9,9 @@
 
 ## 安装
 
-需要 **AstrBot ≥ 4.23.6**、**Python ≥ 3.10**。
+插件 0.3.0 需要 **AstrBot ≥ 4.30.3** 和 **Python ≥ 3.12**。
+
+如果 AstrBot 版本在 4.23.6（含）到 4.30.3（不含）之间，请继续使用 [插件 0.2.6（ZIP）](https://github.com/piexian/astrbot_plugin_skills_mcp_manager/archive/b60e847ef46d9f009dabc3e0aeae47f65bb86b3d.zip)。
 
 在 AstrBot 插件市场搜索 **Skills & MCP 管理器**，或通过以下仓库地址安装：
 
@@ -17,7 +19,7 @@
 https://github.com/piexian/astrbot_plugin_skills_mcp_manager
 ```
 
-安装、更新、删除等操作需要 AstrBot 管理员权限，请先在管理面板配置管理员。
+查看 Skill 和 MCP 列表不需要管理员权限。调用其他 AI 管理工具时，本次调用必须具备 AstrBot 管理员权限；通过命令开始管理交互时，发起消息也必须具备该权限。
 
 ## 快速使用
 
@@ -36,7 +38,7 @@ https://github.com/piexian/astrbot_plugin_skills_mcp_manager
 /skill install https://github.com/anthropics/skills frontend-design
 ```
 
-插件会下载 Skill、返回审查报告，并等待确认。默认 **5 分钟内**由发起者回复以下确认词，才会安装：
+插件会下载 Skill 并返回审查报告，然后默认等待 **5 分钟**。发起人须在原会话内以管理员权限回复对应的确认词，插件才会安装：
 
 | 审查回复语言 | 确认词 |
 |---|---|
@@ -108,6 +110,8 @@ AI 安装工具接收本地或沙盒 ZIP 路径；使用市场链接安装时，
 | `/mcp on <名称>` / `/mcp off <名称>` | 启用 / 禁用 MCP 服务器 |
 | `/mcp del <名称>` | 删除 MCP 服务器 |
 
+`/mcp add` 和 `/mcp update` 只接受发起人在原会话的回复；回复时没有管理员权限就取消，不连接或保存配置。看到提示后即可回复 JSON，连接进度和最终结果显示在原命令的回复中。更新提示不展示原配置，需要查看时可用 `/mcp config <名称>`。
+
 Skill 安装或变更后，发送一条新消息以刷新当前对话的可用能力。
 
 ## 配置
@@ -135,7 +139,7 @@ Skill 安装或变更后，发送一条新消息以刷新当前对话的可用�
 
 **扫描未完成？** 检查报告中的原因。ZIP 上限为 20 MiB，单文件上限为 2 MiB；ZIP64、嵌套压缩包、可执行二进制和部分文件编码暂不支持。
 
-**AI 找不到文件编辑工具？** 在 AstrBot 的“使用电脑能力”设置中选择 `local` 或 `sandbox`，再发送新消息。Skill 文件编辑使用 AstrBot 内置文件工具，详见 [Computer Use 文档](https://docs.astrbot.app/use/computer.html)。
+**AI 如何读写 Skill 文件？** 使用 AstrBot 内置文件工具，Skill 名称和 `SKILL.md` 路径以当前会话的技能清单为准。`list_skills` 用于查看管理清单，包括已禁用项。如果缺少文件工具，请在 `配置文件 → AI → 能力 → 使用电脑能力` 选择 `local` 或 `sandbox`，保存后发送新消息。详见[使用电脑能力文档](https://docs.astrbot.app/use/astrbot-agent-sandbox.html)。
 
 **审查是否保证 Skill 安全？** 静态扫描可帮助识别危险指令和代码模式，但不能保证绝对安全。扫描仅覆盖通过本插件安装或更新的内容。
 

@@ -13,26 +13,12 @@ from astrbot.core.agent.tool import ToolExecResult
 from astrbot.core.astr_agent_context import AstrAgentContext
 from astrbot.core.provider.func_tool_manager import FunctionToolManager
 
-from .utils import MAX_DIFF_TARGET_LEN, mask_sensitive
+from .utils import MAX_DIFF_TARGET_LEN, admin_permission_error, mask_sensitive
 
 _REFRESH_HINT = (
     "提示: 本次会话工具集为快照，变更需下一次请求生效；请发送一条新消息刷新。"
 )
 _MCP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
-
-def _ensure_admin(context: ContextWrapper[AstrAgentContext]) -> str | None:
-    """Return an error JSON string if the user is not admin, else None."""
-    if context.context.event.role != "admin":
-        sender = context.context.event.get_sender_id()
-        return json.dumps(
-            {
-                "ok": False,
-                "error": f"权限不足。用户 {sender} 不是管理员。请在管理面板配置管理员。",
-            },
-            ensure_ascii=False,
-        )
-    return None
 
 
 def _validate_mcp_name(name: str) -> str | None:
@@ -181,8 +167,8 @@ class GetMcpServerConfigTool(FunctionTool):
         server_name: str = "",
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if err := _validate_mcp_name(server_name):
             return err
         try:
@@ -249,8 +235,8 @@ class EnableMcpServerTool(FunctionTool):
         server_name: str = "",
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if err := _validate_mcp_name(server_name):
             return err
         try:
@@ -316,8 +302,8 @@ class DisableMcpServerTool(FunctionTool):
         server_name: str = "",
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if err := _validate_mcp_name(server_name):
             return err
         try:
@@ -391,8 +377,8 @@ class AddMcpServerTool(FunctionTool):
         config: dict | None = None,
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if err := _validate_mcp_name(server_name):
             return err
         if not config or not isinstance(config, dict):
@@ -517,8 +503,8 @@ class UpdateMcpServerTool(FunctionTool):
         replacement_content: str = "",
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if err := _validate_mcp_name(server_name):
             return err
 
@@ -733,8 +719,8 @@ class RemoveMcpServerTool(FunctionTool):
         confirm: bool = False,
         **kwargs: Any,
     ) -> ToolExecResult:
-        if err := _ensure_admin(context):
-            return err
+        if err := admin_permission_error(context):
+            return _err(err)
         if not confirm:
             return _err("请将 confirm 参数设为 true 以确认删除操作。")
         if err := _validate_mcp_name(server_name):
