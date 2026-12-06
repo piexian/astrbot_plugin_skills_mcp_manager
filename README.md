@@ -96,9 +96,13 @@ AI 安装和 ZIP 更新工具按当前会话的运行时取文件：`sandbox` �
 
 ## 命令
 
+`/skill ls` 和 `list_skills` 保留同名的每个来源。管理已有 Skill 时，填唯一名称或照抄清单中的 `resource_key`，例如 `/skill off skills/frontend-design`。本地和插件项可分别启停；工作区项只表示已发现，本次对话能用哪些 Skill 由宿主决定。
+
+安装只新建本地 Skill，不会改动同名插件或工作区文件。更新和删除只能选已有本地项；如果存在同名插件项，AstrBot 不允许删除本地项。
+
 | 命令 | 用途 |
 |---|---|
-| `/skill ls` | 列出全局与当前工作区 Skills |
+| `/skill ls` | 按来源列出 Skills 和资源键，包括禁用项 |
 | `/skill install [链接] [技能名] [--force]` | 安装 Skill，省略链接进入上传模式 |
 | `/skill update <名称> [链接] [技能名] [--force]` | 更新 Skill，省略链接进入上传模式 |
 | `/skill on <名称>` / `/skill off <名称>` | 启用 / 禁用 Skill |

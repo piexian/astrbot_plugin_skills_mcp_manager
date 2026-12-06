@@ -53,7 +53,7 @@ Use this skill when the user asks to list, enable, disable, install, delete, or 
 
 ### `list_skills`
 
-Use this to check the management inventory and activation status, including disabled Skills. For a Skill available to the current session, AstrBot supplies its name and `SKILL.md` path in the session's skill list.
+Use `skill_name` for either an exact `resource_key` from this inventory or a unique name. If the name is shared, ask which key to use. `active` is the global switch for a local or plugin Skill; workspace entries indicate discovery only. AstrBot supplies this request's available Skills and paths separately.
 
 ```json
 {}
@@ -68,6 +68,7 @@ Typical result:
     "skills": [
       {
         "name": "web-search",
+        "resource_key": "skills/web-search",
         "description": "Search the web",
         "active": true,
         "source_type": "local_only",
@@ -87,12 +88,12 @@ Typical result:
 ### `disable_skill`
 
 ```json
-{"skill_name": "web-search"}
+{"skill_name": "skills/web-search"}
 ```
 
 ### `delete_skill`
 
-Only call this after the user explicitly confirms deletion.
+Only delete a local Skill after explicit confirmation. AstrBot also protects local Skills whose name is shared by a plugin Skill.
 
 ```json
 {"skill_name": "old-skill", "confirm": true}
@@ -114,12 +115,12 @@ Both ZIP tools use the current session's runtime:
 - `local` or `none`: use an existing absolute host ZIP path supplied by the administrator.
 
 The ZIP may contain either a single top-level Skill directory or `SKILL.md` directly at the ZIP root.
-The plugin scans the candidate bundle before installing. Existing names must be updated explicitly. All outcomes include `scan`; use `ok` and `operation_status` to determine whether installation actually completed.
+Installation creates a new local Skill; it never replaces an existing local directory or modifies a same-named plugin or workspace Skill. Use `ok` and `operation_status` alongside the `scan` report.
 Installation, updates and deletion wait for AstrBot's best-effort sync to active sandboxes. Report the local result; individual sandbox failures are logged by AstrBot.
 
 ### `update_skill_from_zip`
 
-Use this to replace an existing Skill with a ZIP archive.
+Use this to replace an existing local Skill. If another source shares its name, pass the local `resource_key`.
 
 ```json
 {"skill_name": "my-skill", "zip_path": "/tmp/my-skill.zip", "confirm": true}
@@ -248,7 +249,7 @@ Only call this after explicit user confirmation.
 
 1. Call `list_skills`.
 2. Call `list_mcp_servers`.
-3. Summarize active, disabled, and unavailable items.
+3. Report global Skill switches, discovered workspace Skills, and MCP server status separately.
 
 ### User asks: "Disable the weather tool"
 
@@ -287,9 +288,10 @@ All lifecycle tools return JSON-like results:
 Common errors:
 
 - Permission denied: this invocation lacks administrator permission.
-- Invalid name: the Skill or MCP server name does not match allowed characters.
+- Invalid name: the new local Skill or MCP server name does not match the allowed characters.
+- Ambiguous Skill name: show the returned keys and ask which source to manage.
 - Not found: the target Skill or MCP server does not exist.
-- Duplicate target: a Skill or MCP server with that name already exists.
+- Duplicate target: the local Skill directory or MCP server already exists.
 - Connection test failed: the MCP server config is invalid or unreachable.
 - Confirmation required: a destructive operation was called without `confirm=true`.
 
