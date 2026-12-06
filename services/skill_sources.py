@@ -117,6 +117,9 @@ class PublicHTTP:
             except ValueError as exc:
                 if isinstance(exc, SourceError):
                     raise
+                # 主机名不是字面 IP（例如重定向后的域名），在跟随之前
+                # 立即通过受限解析器解析并校验，避免仅在连接阶段才被动检查。
+                await self.resolver.resolve(parsed.hostname)
             headers = {}
             if parsed.hostname == "api.github.com" and self.github_token:
                 headers["Authorization"] = f"Bearer {self.github_token}"
