@@ -59,7 +59,7 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
 
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"ASTRBOT_ROOT": str(self.root)}))
-        (self.root / "data").mkdir()
+        (self.root / "data" / "temp").mkdir(parents=True)
 
         self.stage = ProcessStage()
         self.stage.ctx = SimpleNamespace(
@@ -110,12 +110,14 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
             pass
 
     @asynccontextmanager
-    async def waiting(self, command, origin, *args, prompt_receipt=None):
+    async def waiting(
+        self, command, origin, *args, prompt_receipt=None, prompt_contains=""
+    ):
         key = self.main._ManagementSessionFilter(origin).session_id
         prompted = asyncio.Event()
 
-        async def record_prompt(_):
-            if not prompted.is_set():
+        async def record_prompt(message):
+            if not prompted.is_set() and prompt_contains in message.get_plain_text():
                 prompted.set()
                 if prompt_receipt is not None:
                     await prompt_receipt
@@ -417,12 +419,15 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_skill_upload_link_and_confirmation_check_event_permissions(self):
         from astrbot.api.message_components import File
+        from astrbot.core.astr_agent_runtime.computer import computer_client
 
         path = self.archive()
         attachment = File(name=path.name, file=str(path))
         self.plugin.scan_delivery.deliver = AsyncMock()
         self.plugin.skill_sources.resolve = AsyncMock()
-        self.enterContext(patch.object(self.main, "_try_sync_to_sandboxes"))
+        sync = self.enterContext(
+            patch.object(computer_client, "sync_skills_to_active_sandboxes")
+        )
         restricted = chat_event()
         restricted.set_extra("_api_key_allow_admin_role", False)
         for prepare, source in (
@@ -437,14 +442,265 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(path.is_file())
         self.plugin.skill_sources.resolve.assert_not_awaited()
 
-        async with self.waiting(self.plugin.skill_install, chat_event()) as (task, _):
-            upload = chat_event()
-            upload.message_obj.message = [attachment]
-            await self.dispatch(upload)
-            self.assertIn("待确认", sent_text(upload))
-            confirmation = chat_event("确认")
-            confirmation.set_extra("_api_key_allow_admin_role", False)
-            await self.dispatch(confirmation)
-            await asyncio.wait_for(task, 2)
-            self.assertIn("权限已失效", sent_text(confirmation))
+        origin = chat_event()
+        upload = chat_event()
+        upload.message_obj.message = [attachment]
+        confirmation = chat_event("确认")
+        confirmation.set_extra("_api_key_allow_admin_role", False)
+
+        async def respond(message):
+            text = message.get_plain_text()
+            if "请在 120 秒内" in text:
+                await self.dispatch(upload)
+            elif "待确认内容" in text:
+                await self.dispatch(confirmation)
+
+        origin.send.side_effect = respond
+        await asyncio.wait_for(self.plugin.skill_install(origin), 3)
+        self.assertIn("权限已失效", sent_text(confirmation))
+        self.assertIn("取消", sent_text(origin))
         self.assertFalse((self.root / "data" / "skills" / "guide").exists())
+        sync.assert_not_awaited()
+
+    async def test_event_cleanup_only_removes_new_native_downloads(self):
+        from astrbot.api.message_components import File
+        from astrbot.core.message import components
+        from astrbot.core.platform.astr_message_event import event_context
+
+        content = self.archive().read_bytes()
+        platform_file = self.root / "data" / "temp" / "fileseg_platform.zip"
+        platform_file.write_bytes(content)
+        url = "https://files.example/guide.zip"
+        downloads = []
+
+        async def download(_url, path):
+            downloads.append(Path(path))
+            Path(path).write_bytes(content)
+
+        class PlatformFile(File):
+            async def get_file(self, allow_return_url=False):
+                return str(platform_file)
+
+        self.plugin.scan_delivery.deliver = AsyncMock()
+        with patch.object(components, "download_file", side_effect=download):
+            for attachment in (
+                File(name="guide.zip", file=platform_file.as_uri(), url=url),
+                PlatformFile(name="guide.zip", url=url),
+            ):
+                upload = chat_event()
+                with event_context(upload):
+                    result, _ = await self.plugin._prepare_skill_upload(
+                        upload, attachment
+                    )
+                    self.assertTrue(result["ok"], result)
+                self.assertEqual(platform_file.read_bytes(), content)
+            self.assertFalse(downloads)
+
+            attachment = File(name="guide.zip", file=url, url=url)
+            upload = chat_event()
+            with event_context(upload):
+                result, candidate = await self.plugin._prepare_skill_upload(
+                    upload, attachment
+                )
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(len(downloads), 1)
+                self.assertEqual(downloads[0].read_bytes(), content)
+            self.assertFalse(downloads[0].exists())
+            self.assertEqual(attachment.file_, url)
+            self.assertEqual(
+                candidate.files["guide/SKILL.md"], b"# Guide\nLocal documentation.\n"
+            )
+        self.assertEqual(platform_file.read_bytes(), content)
+
+    async def test_skill_prompt_failure_and_cancellation_release_both_waiters(self):
+        sources = importlib.import_module(f"{PACKAGE}.services.skill_sources")
+        link = "https://github.com/example/guide"
+        self.plugin.skill_sources.resolve = AsyncMock(
+            return_value=sources.SourceBundle(
+                "guide", {"SKILL.md": b"Guide"}, {"url": link}
+            )
+        )
+        self.plugin.scan_delivery.deliver = AsyncMock()
+        for source in ("", link):
+            for outcome in ("send_error", "send_cancelled", "command_cancelled"):
+                with self.subTest(source=source, outcome=outcome):
+                    receipt = asyncio.get_running_loop().create_future()
+                    async with self.waiting(
+                        self.plugin.skill_install,
+                        chat_event(),
+                        source,
+                        prompt_receipt=receipt,
+                        prompt_contains="待确认内容" if source else "请在 120 秒内",
+                    ) as (task, waiter):
+                        if source:
+                            reply = chat_event("确认")
+                            await self.dispatch(reply)
+                            self.assertTrue(waiter.session_controller.future.done())
+                            reply.send.assert_not_awaited()
+                        if outcome == "send_error":
+                            receipt.set_exception(OSError("prompt failed"))
+                            error = OSError
+                        else:
+                            if outcome == "send_cancelled":
+                                receipt.cancel()
+                            else:
+                                task.cancel()
+                            error = asyncio.CancelledError
+                        with self.assertRaises(error):
+                            await asyncio.wait_for(task, 2)
+                    self.assertTrue(receipt.done())
+                    self.assertFalse((self.root / "data" / "skills" / "guide").exists())
+
+    async def test_cancelled_upload_report_releases_the_command(self):
+        from astrbot.api.message_components import File
+
+        self.plugin.scan_delivery.deliver = AsyncMock(
+            side_effect=asyncio.CancelledError
+        )
+        path = self.archive()
+        upload = chat_event()
+        upload.message_obj.message = [File(name=path.name, file=str(path))]
+        async with self.waiting(self.plugin.skill_install, chat_event()) as (task, _):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.dispatch(upload)
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+        self.assertTrue(path.is_file())
+        self.assertFalse((self.root / "data" / "skills" / "guide").exists())
+
+    async def test_confirmation_queued_during_upload_is_not_an_install_request(self):
+        from astrbot.api.message_components import File
+
+        reporting = asyncio.Event()
+        release = asyncio.Event()
+        early = asyncio.Event()
+        prompted = asyncio.Event()
+        origin = chat_event()
+        delayed = chat_event("确认")
+        upload = chat_event()
+        upload.message_obj.message = [File(name="guide.zip", file=str(self.archive()))]
+
+        async def report(*_):
+            reporting.set()
+            await release.wait()
+
+        async def early_confirmation():
+            early.set()
+            await self.dispatch(chat_event("确认"))
+
+        async def record(message):
+            if "待确认内容" in message.get_plain_text():
+                prompted.set()
+
+        self.plugin.scan_delivery.deliver = report
+        async with self.waiting(self.plugin.skill_install, origin) as (task, _):
+            origin.send.side_effect = record
+            async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+                tasks.create_task(self.dispatch(upload))
+                await reporting.wait()
+                tasks.create_task(early_confirmation())
+                await early.wait()
+                release.set()
+            await asyncio.wait_for(prompted.wait(), 2)
+            await self.dispatch(delayed)
+            await self.dispatch(chat_event("取消"))
+            await asyncio.wait_for(task, 2)
+        self.assertIn("取消", sent_text(origin))
+        self.assertFalse((self.root / "data" / "skills" / "guide").exists())
+
+    async def test_webchat_update_receipt_survives_confirmation_request_end(self):
+        from astrbot.core.astr_agent_runtime.computer import computer_client
+        from astrbot.core.pipeline.scheduler import PipelineScheduler
+        from astrbot.core.platform.sources.webchat import webchat_event
+        from astrbot.core.platform.sources.webchat.message_parts_helper import (
+            parse_webchat_message_parts,
+        )
+        from astrbot.core.platform.sources.webchat.webchat_queue_mgr import (
+            WebChatQueueMgr,
+        )
+        from astrbot.core.utils.metrics import Metric
+
+        attachments = self.root / "data" / "attachments"
+        attachments.mkdir()
+        path = attachments / "uploaded.md"
+        path.write_bytes(b"Updated guide")
+        target = self.root / "data" / "skills" / "guide" / "SKILL.md"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"Original guide")
+        self.plugin.scan_delivery.deliver = AsyncMock()
+        queues = WebChatQueueMgr()
+        self.enterContext(patch.object(webchat_event, "webchat_queue_mgr", queues))
+        self.enterContext(
+            patch.object(webchat_event, "attachments_dir", str(attachments))
+        )
+        self.enterContext(patch.object(Metric, "upload", new_callable=AsyncMock))
+        ctx = Mock()
+        config_mgr = ctx.plugin_manager.context.astrbot_config_mgr
+        config_mgr._create_message_config.return_value = ({}, frozenset())
+        scheduler = PipelineScheduler(ctx)
+
+        async def process(event):
+            if event.message_obj.message_id == "command":
+                await self.plugin.skill_update(event, "guide")
+            else:
+                await self.dispatch(event)
+
+        scheduler.stages = [SimpleNamespace(process=process)]
+        snapshots = []
+
+        async def sync():
+            snapshots.append(target.read_bytes() if target.exists() else None)
+
+        self.enterContext(
+            patch.object(
+                computer_client, "sync_skills_to_active_sandboxes", side_effect=sync
+            )
+        )
+
+        def request(request_id, text):
+            base = chat_event(text)
+            base.message_obj.message_id = request_id
+            event = webchat_event.WebChatMessageEvent(
+                text, base.message_obj, base.platform_meta, base.session_id
+            )
+            event.role = "admin"
+            return event, queues.get_or_create_back_queue(request_id)
+
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                origin, results = request("command", "/skill update guide")
+                upload, upload_queue = request("upload", "")
+                upload.message_obj.message, _, _ = await parse_webchat_message_parts(
+                    [{"type": "file", "path": str(path), "filename": "SKILL.md"}],
+                    strict=True,
+                )
+                async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                    command = tasks.create_task(scheduler.execute(origin))
+                    self.assertIn("上传文件", (await results.get())["data"])
+                    await scheduler.execute(upload)
+                    self.assertEqual((await upload_queue.get())["type"], "end")
+                    queues.remove_back_queue("upload")
+                    self.assertEqual(path.read_bytes(), b"Updated guide")
+                    self.assertIn("待确认内容", (await results.get())["data"])
+                    if conflict:
+                        target.write_bytes(b"Concurrent edit")
+                    reply, reply_queue = request("reply", "确认")
+                    await scheduler.execute(reply)
+                    self.assertEqual((await reply_queue.get())["type"], "end")
+                    queues.remove_back_queue("reply")
+                    await command
+                    receipt = await results.get()
+                    self.assertEqual(receipt["message_id"], "command")
+                    expected = "已改变" if conflict else "已安装或更新"
+                    self.assertIn(expected, receipt["data"])
+                    self.assertEqual((await results.get())["type"], "end")
+                queues.remove_back_queue("command")
+                self.assertEqual(
+                    target.read_bytes(),
+                    b"Concurrent edit" if conflict else b"Updated guide",
+                )
+                self.assertEqual(snapshots, [b"Updated guide"])
+        deletion = chat_event()
+        await self.plugin.skill_del(deletion, "guide")
+        self.assertIn("已删除", deletion.get_result().get_plain_text())
+        self.assertEqual(snapshots, [b"Updated guide", None])

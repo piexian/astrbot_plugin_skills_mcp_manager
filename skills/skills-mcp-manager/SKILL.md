@@ -108,13 +108,14 @@ Use this to install a Skill from a ZIP path.
 {"zip_path": "/tmp/my-skill.zip", "skill_name_hint": "my-skill"}
 ```
 
-`zip_path` may be:
+Both ZIP tools use the current session's runtime:
 
-- A host absolute path.
-- A sandbox path, when AstrBot is running with a sandbox runtime. The tool downloads it to the host before installing.
+- `sandbox`: use a path accessible to this sandbox. If access is denied, do not retry through the shell or a host path.
+- `local` or `none`: use an existing absolute host ZIP path supplied by the administrator.
 
 The ZIP may contain either a single top-level Skill directory or `SKILL.md` directly at the ZIP root.
 The plugin scans the candidate bundle before installing. Existing names must be updated explicitly. All outcomes include `scan`; use `ok` and `operation_status` to determine whether installation actually completed.
+Installation, updates and deletion wait for AstrBot's best-effort sync to active sandboxes. Report the local result; individual sandbox failures are logged by AstrBot.
 
 ### `update_skill_from_zip`
 

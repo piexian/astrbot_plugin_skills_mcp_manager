@@ -13,14 +13,16 @@ import shlex
 import tempfile
 import time
 import zipfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger, star
 from astrbot.api.agents import AgentPermissions
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.core.skills.skill_manager import SkillManager
+from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.session_waiter import (
     SessionController,
     SessionFilter,
@@ -48,13 +50,13 @@ from .tools import (
     UpdateSkillFromZipTool,
 )
 from .tools.skill_tools import (
-    _try_sync_to_sandboxes,
     call_list_skills,
     check_workspace_only_conflict,
     format_skill_permission_error,
     get_plugin_skill_origins,
     list_session_workspace_skills_with_status,
     resolve_session_workspace_root,
+    sync_skill_change,
 )
 from .tools.utils import mask_sensitive
 
@@ -74,6 +76,65 @@ class _ManagementSessionFilter(SessionFilter):
 
     def matches(self, event: AstrMessageEvent) -> bool:
         return self.filter(event) == self.session_id
+
+
+async def _wait_for_prompted_reply(
+    origin: AstrMessageEvent,
+    session_filter: _ManagementSessionFilter,
+    waiter,
+    prompt: str,
+    timeout: float,
+    submitted: Callable[[], bool],
+    timeout_message: str,
+) -> bool:
+    async def wait_for_reply() -> bool:
+        try:
+            await waiter(origin, session_filter=session_filter)
+        except TimeoutError:
+            return False
+        return True
+
+    async def send_to_origin(text: str) -> None:
+        async with asyncio.timeout(timeout):
+            await origin.send(origin.plain_result(text))
+
+    # AstrBot registers the filter and session before the waiter first yields.
+    reply = asyncio.create_task(wait_for_reply())
+    delivery = asyncio.create_task(send_to_origin(prompt))
+    try:
+        done, _ = await asyncio.wait(
+            (reply, delivery), return_when=asyncio.FIRST_COMPLETED
+        )
+        if delivery in done:
+            delivery.result()
+        in_time = await reply
+        if submitted():
+            await delivery
+    finally:
+        reply.cancel()
+        delivery.cancel()
+        await asyncio.gather(reply, delivery, return_exceptions=True)
+
+    if not in_time:
+        await send_to_origin(timeout_message)
+    return in_time
+
+
+async def _skill_upload_path(event: AstrMessageEvent, attachment: Comp.File) -> str:
+    if type(attachment) is not Comp.File or not attachment.url:
+        return await attachment.get_file()
+
+    # Only the native downloader changes file_ on this private component.
+    original = attachment.file_ or ""
+    native = Comp.File(name=attachment.name or "", file=original, url=attachment.url)
+    path = await native.get_file()
+    if (
+        native.file_ != original
+        and native.file_ == path
+        and Path(path).parent == Path(get_astrbot_temp_path())
+    ):
+        event.track_temporary_local_file(path)
+    return path
 
 
 def _skill_link_arguments(*args):
@@ -161,7 +222,6 @@ class Main(star.Star):
         skill_name: str = "",
         force: bool = False,
     ):
-        file_path = None
         prepared = None
         try:
             if not AgentPermissions.from_event(event).is_admin:
@@ -185,7 +245,7 @@ class Main(star.Star):
                 if ws_conflict:
                     result = failed_result(ws_conflict, code="readonly_skill")
                 else:
-                    file_path = await attachment.get_file()
+                    file_path = await _skill_upload_path(event, attachment)
                     result, prepared = await self.skill_installer.prepare(
                         mgr,
                         file_path,
@@ -198,12 +258,6 @@ class Main(star.Star):
         except Exception:
             logger.exception("Skill upload preparation failed")
             result = failed_result("无法取得上传文件或初始化安装服务。")
-        finally:
-            if file_path and os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except OSError:
-                    logger.warning("Could not remove temporary skill upload")
         return await self._show_skill_report(event, result), prepared
 
     async def _prepare_skill_link(
@@ -555,11 +609,10 @@ class Main(star.Star):
                 event.set_result(MessageEventResult().message(f"[失败] {ws_conflict}"))
                 return
             mgr.delete_skill(name)
-            event.set_result(
-                MessageEventResult().message(
-                    f"[成功] 已删除 Skill: {name}\n提示: 下一次对话生效"
-                )
+            message = await sync_skill_change(
+                f"[成功] 已删除 Skill: {name}\n提示: 下一次对话生效"
             )
+            event.set_result(MessageEventResult().message(message))
         except PermissionError as exc:
             event.set_result(
                 MessageEventResult().message(
@@ -783,75 +836,69 @@ class Main(star.Star):
         source: str = "",
         selection: str = "",
     ) -> None:
-        import astrbot.api.message_components as Comp
-
         pending = []
-        phase = "upload"
-        deadline = 0.0
         confirmed = False
-        confirmation_event = origin
         confirm_word = confirmation_word(self.scan_review.language)
+        timeout = self.skill_confirm_timeout
 
-        def discard():
-            for candidate in pending:
-                candidate.files.clear()
-                candidate.consumed = True
-            pending.clear()
+        async def wait_for_skill_reply(handler, prompt, seconds, submitted):
+            @session_waiter(timeout=seconds, record_history_chains=False)
+            async def receive(controller: SessionController, event: AstrMessageEvent):
+                if not session_filter.matches(event):
+                    return
+                try:
+                    if not AgentPermissions.from_event(event).is_admin:
+                        await event.send(
+                            event.plain_result("管理员权限已失效，取消安装。")
+                        )
+                        controller.stop()
+                        return
+                    if event.message_str in {"结束", "取消", "done"}:
+                        controller.stop()
+                        return
+                    await handler(controller, event)
+                except asyncio.CancelledError:
+                    # AstrBot leaves the waiter pending if the reply task is cancelled.
+                    controller.future.cancel()
+                    raise
 
-        async def confirmation_prompt(event):
-            names = [p.result["data"]["skill_name"] for p in pending]
-            await event.send(
-                event.plain_result(
-                    "尚未安装/更新。待确认内容："
-                    + "；".join(names)
-                    + ("\n强制模式：将忽略内容分析结果，但仍需确认。" if force else "")
-                    + f"\n请在 {self.skill_confirm_timeout} 秒内仅发送“{confirm_word}”；超时不安装。"
-                )
+            return await _wait_for_prompted_reply(
+                origin,
+                session_filter,
+                receive,
+                prompt,
+                seconds,
+                submitted,
+                "等待超时，未安装或更新 Skill。请重新发起命令。",
             )
 
-        @session_waiter(
-            timeout=self.skill_confirm_timeout if source else 120,
-            record_history_chains=False,
-        )
-        async def waiter(
+        async def queue_candidate(controller, event, result, candidate):
+            if controller.future.done():
+                if candidate is not None:
+                    candidate.files.clear()
+                    candidate.consumed = True
+            elif candidate is None:
+                await event.send(
+                    event.plain_result("未进入待安装队列：" + result["error"])
+                )
+            else:
+                pending.append(candidate)
+
+        async def collect_upload(
             controller: SessionController, event: AstrMessageEvent
         ) -> None:
-            nonlocal phase, deadline, confirmed, confirmation_event
-            if not session_filter.matches(event):
-                return
-            if not AgentPermissions.from_event(event).is_admin:
-                await event.send(event.plain_result("管理员权限已失效，取消安装。"))
-                controller.stop()
-                return
-            if phase == "confirm":
-                if time.monotonic() >= deadline:
-                    controller.stop(TimeoutError("确认超时"))
-                    return
-                # Do not trim, infer intent, accept synonyms, or extend the deadline.
-                messages = event.get_messages()
-                if (
-                    event.message_str != confirm_word
-                    or any(not isinstance(msg, Comp.Plain) for msg in messages)
-                    or "".join(msg.text for msg in messages) != confirm_word
-                ):
-                    await event.send(
-                        event.plain_result(
-                            f"尚未安装。仅接受纯文本“{confirm_word}”，其他回复不会延长确认期限。"
-                        )
-                    )
-                    return
-                confirmed = True
-                confirmation_event = event
-                controller.stop()
-                return
-            if event.message_str in {"结束", "取消", "done"}:
-                controller.stop()
-                return
             attachments = [
                 msg for msg in event.get_messages() if isinstance(msg, Comp.File)
             ]
-            link = event.message_str.strip()
-            if not attachments and link.startswith("https://"):
+            if not attachments:
+                link = event.message_str.strip()
+                if not link.startswith("https://"):
+                    await event.send(
+                        event.plain_result(
+                            "请发送技能链接或 ZIP 文件；更新也可发送单个文件。发送“取消”结束。"
+                        )
+                    )
+                    return
                 try:
                     args = shlex.split(link)
                     if len(args) > 2:
@@ -867,35 +914,19 @@ class Main(star.Star):
                     skill_name=skill_name,
                     force=force,
                 )
-                if controller.future.done():
-                    if candidate is not None:
-                        candidate.files.clear()
-                        candidate.consumed = True
-                    discard()
-                    return
-                if candidate is not None:
-                    pending.append(candidate)
-                else:
-                    await event.send(
-                        event.plain_result("该链接未进入待安装队列：" + result["error"])
-                    )
-            elif not attachments:
-                await event.send(
-                    event.plain_result(
-                        "请发送技能链接或 ZIP 文件；更新也可发送单个文件。发送“取消”结束。"
-                    )
-                )
-                return
+                await queue_candidate(controller, event, result, candidate)
+
             for attachment in attachments:
-                if not skill_name and not attachment.name.lower().endswith(".zip"):
+                if controller.future.done():
+                    return
+                is_zip = (attachment.name or "").lower().endswith(".zip")
+                if not skill_name and not is_zip:
                     await event.send(event.plain_result("安装仅支持 ZIP 文件。"))
                     continue
                 controller.keep(timeout=120, reset_timeout=True)
-                operation = (
-                    ("replace" if attachment.name.lower().endswith(".zip") else "file")
-                    if skill_name
-                    else "install"
-                )
+                operation = "install"
+                if skill_name:
+                    operation = "replace" if is_zip else "file"
                 result, candidate = await self._prepare_skill_upload(
                     event,
                     attachment,
@@ -903,86 +934,87 @@ class Main(star.Star):
                     skill_name=skill_name,
                     force=force,
                 )
-                if controller.future.done():
-                    if candidate is not None:
-                        candidate.files.clear()
-                        candidate.consumed = True
-                    discard()
-                    return
-                if candidate is not None:
-                    pending.append(candidate)
-                else:
-                    await event.send(
-                        event.plain_result("该文件未进入待安装队列：" + result["error"])
-                    )
-            if not pending:
-                controller.stop()
-                return
-            await confirmation_prompt(event)
-            if controller.future.done():
-                discard()
-                return
-            phase = "confirm"
-            deadline = time.monotonic() + self.skill_confirm_timeout
-            controller.keep(timeout=self.skill_confirm_timeout, reset_timeout=True)
+                await queue_candidate(controller, event, result, candidate)
+            controller.stop()
 
-        try:
-            await origin.send(
-                origin.plain_result(
-                    (
-                        f"Skill 更新模式: {skill_name}"
-                        if skill_name
-                        else "Skill 安装模式"
-                    )
-                    + (
-                        "\n正在解析并下载技能链接。"
-                        if source
-                        else "\n请在 120 秒内发送技能链接或上传文件。"
-                    )
-                    + f"将先返回报告，再等待“{confirm_word}”。"
-                    + (
-                        "\n已启用 --force，内容分析不阻断安装；路径和包结构检查仍执行。"
-                        if force
-                        else ""
+        # Replies queued during upload stay with the upload waiter, not this one.
+        async def confirm(controller: SessionController, event: AstrMessageEvent):
+            nonlocal confirmed
+            if time.monotonic() >= deadline:
+                controller.stop(TimeoutError("确认超时"))
+                return
+            if event.created_at < confirmation_started:
+                return
+            messages = event.get_messages()
+            if (
+                event.message_str != confirm_word
+                or any(not isinstance(msg, Comp.Plain) for msg in messages)
+                or "".join(msg.text for msg in messages) != confirm_word
+            ):
+                await event.send(
+                    event.plain_result(
+                        f"尚未安装。仅接受纯文本“{confirm_word}”，其他回复不会延长确认期限。"
                     )
                 )
-            )
+                return
+            confirmed = True
+            controller.stop()
+
+        mode = f"Skill 更新模式: {skill_name}" if skill_name else "Skill 安装模式"
+        if force:
+            mode += "\n已启用 --force，内容分析不阻断安装；路径和包结构检查仍执行。"
+        cancelled = "操作已取消，未安装或更新 Skill。"
+        try:
             if source:
+                await origin.send(
+                    origin.plain_result(mode + "\n正在解析并下载技能链接。")
+                )
                 result, candidate = await self._prepare_skill_link(
-                    origin,
-                    source,
-                    selection,
-                    skill_name=skill_name,
-                    force=force,
+                    origin, source, selection, skill_name=skill_name, force=force
                 )
                 if candidate is None:
                     await origin.send(origin.plain_result("未安装：" + result["error"]))
                     return
                 pending.append(candidate)
-                await confirmation_prompt(origin)
-                phase = "confirm"
-                deadline = time.monotonic() + self.skill_confirm_timeout
-            await waiter(origin, session_filter=session_filter)
-            if confirmed:
-                for candidate in pending:
-                    result = await self.skill_installer.commit(candidate)
-                    if result["ok"]:
-                        _try_sync_to_sandboxes()
-                    await confirmation_event.send(
-                        confirmation_event.plain_result(
-                            result.get("message") if result["ok"] else result["error"]
-                        )
-                    )
             else:
-                await origin.send(
-                    origin.plain_result("操作已取消，未安装或更新 Skill。")
+                prompt = (
+                    mode
+                    + "\n请在 120 秒内发送技能链接或上传文件。收到审查报告后再确认。"
                 )
-        except TimeoutError:
-            await origin.send(
-                origin.plain_result("等待超时，未安装或更新 Skill。请重新发起命令。")
-            )
+                if not await wait_for_skill_reply(
+                    collect_upload, prompt, 120, lambda: bool(pending)
+                ):
+                    return
+                if not pending:
+                    await origin.send(origin.plain_result(cancelled))
+                    return
+
+            names = "；".join(p.result["data"]["skill_name"] for p in pending)
+            prompt = f"尚未安装/更新。待确认内容：{names}"
+            if force:
+                prompt += "\n强制模式：将忽略内容分析结果，但仍需确认。"
+            prompt += f"\n请在 {timeout} 秒内仅发送“{confirm_word}”；超时不安装。"
+            confirmation_started = time.time()
+            deadline = time.monotonic() + timeout
+            if not await wait_for_skill_reply(
+                confirm, prompt, timeout, lambda: confirmed
+            ):
+                return
+            if not confirmed:
+                await origin.send(origin.plain_result(cancelled))
+                return
+            for candidate in pending:
+                result = await self.skill_installer.commit(candidate)
+                if result["ok"]:
+                    message = await sync_skill_change(result["message"])
+                else:
+                    message = result["error"]
+                await origin.send(origin.plain_result(message))
         finally:
-            discard()
+            for candidate in pending:
+                candidate.files.clear()
+                candidate.consumed = True
+            pending.clear()
 
     # ==================== MCP Command Group ====================
 
@@ -1268,36 +1300,15 @@ class Main(star.Star):
             submission = config
             controller.stop()
 
-        async def wait_for_reply() -> bool:
-            try:
-                await collect(origin, session_filter=session_filter)
-            except TimeoutError:
-                return False
-            return True
-
-        async def send_to_origin(text: str) -> None:
-            async with asyncio.timeout(_MCP_CONFIG_TIMEOUT):
-                await origin.send(origin.plain_result(text))
-
-        # AstrBot registers the waiter's filter and session before yielding to delivery.
-        waiter = asyncio.create_task(wait_for_reply())
-        delivery = asyncio.create_task(send_to_origin(prompt))
-        try:
-            done, _ = await asyncio.wait(
-                (waiter, delivery), return_when=asyncio.FIRST_COMPLETED
-            )
-            if delivery in done:
-                delivery.result()
-            reply_in_time = await waiter
-            if submission is not None:
-                await delivery
-        finally:
-            waiter.cancel()
-            delivery.cancel()
-            await asyncio.gather(waiter, delivery, return_exceptions=True)
-
-        if not reply_in_time:
-            await send_to_origin("操作超时，请重新发送命令")
+        await _wait_for_prompted_reply(
+            origin,
+            session_filter,
+            collect,
+            prompt,
+            _MCP_CONFIG_TIMEOUT,
+            lambda: submission is not None,
+            "操作超时，请重新发送命令",
+        )
         return submission
 
     @filter.permission_type(filter.PermissionType.ADMIN)

@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import os
 import re
-import shlex
-import uuid
+import tempfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ from astrbot.api import FunctionTool, logger
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import ToolExecResult
 from astrbot.core.astr_agent_context import AstrAgentContext
+from astrbot.core.astr_agent_runtime.computer import computer_client
 from astrbot.core.skills.skill_manager import SkillManager
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 
@@ -25,6 +26,12 @@ from ..services.skill_install import SkillInstallService, failed_result
 from .utils import admin_permission_error
 
 _SKILL_NAME_RE = re.compile(r"^[\w.-]+$")
+# Both get_booter on first use and active-sandbox sync write skills_bundle.zip.
+_SANDBOX_SYNC_LOCK = asyncio.Lock()
+_ZIP_PATH_HELP = (
+    "sandbox 只接受当前会话的沙盒路径；"
+    "local/none 只接受管理员提供的已有宿主 ZIP 绝对路径。"
+)
 
 _REFRESH_HINT = (
     "提示: 本次会话工具集为快照，变更需下一次请求生效；请发送一条新消息刷新。"
@@ -222,108 +229,55 @@ def format_skill_permission_error(
     return f"Skill '{name}' 为只读或受保护状态，不支持{action}。"
 
 
-def _try_sync_to_sandboxes() -> None:
-    """Best-effort sync skills to active sandboxes after install."""
+async def sync_skill_change(message: str) -> str:
+    """Return the local change receipt after AstrBot's best-effort sync."""
     try:
-        import asyncio
-
-        from astrbot.core.computer.computer_client import (
-            sync_skills_to_active_sandboxes,
-        )
-
-        asyncio.ensure_future(sync_skills_to_active_sandboxes())
+        async with _SANDBOX_SYNC_LOCK:
+            await computer_client.sync_skills_to_active_sandboxes()
     except Exception:
-        logger.warning("Could not schedule Skill synchronization", exc_info=True)
+        logger.warning(
+            "Could not sync local Skill change to active sandboxes", exc_info=True
+        )
+        return message + "\n活动沙盒同步失败，请查看日志。"
+    return message
 
 
+@asynccontextmanager
 async def _resolve_zip_path(
     zip_path: str, context: ContextWrapper[AstrAgentContext]
-) -> tuple[str, str | None]:
-    """Resolve a ZIP path, downloading from sandbox if needed.
-
-    Returns:
-        (actual_local_path, tmp_file_or_none)
-        If tmp_file is not None, caller must clean it up.
-    """
-    if os.path.exists(zip_path):
-        return zip_path, None
-
-    # Path doesn't exist locally — try downloading from sandbox
-    from astrbot.core.computer.computer_client import get_booter
-
-    session_id = context.context.event.unified_msg_origin
-    booter = await get_booter(context.context.context, session_id)
-    tmp_dir = get_astrbot_temp_path()
-    os.makedirs(tmp_dir, exist_ok=True)
-    tmp_file = os.path.join(tmp_dir, f"skill_install_{uuid.uuid4().hex[:8]}.zip")
+) -> AsyncIterator[str]:
+    """Borrow a host ZIP or download a session sandbox ZIP into a private directory."""
+    umo, star_ctx = _extract_session_scope(context)
+    if not umo:
+        raise SkillZipPathError("无法识别当前会话，不能读取 ZIP。")
     try:
-        await _download_sandbox_zip(booter, zip_path, tmp_file)
-    except SkillZipPathError:
-        raise
+        config = star_ctx.get_config(umo=umo)
+        runtime = config["provider_settings"]["computer_use_runtime"]
     except Exception as exc:
-        raise SkillZipPathError(
-            f"无法从沙盒下载 ZIP 文件: {zip_path}。"
-            "请确认文件存在，并且路径位于当前沙盒工作区内。"
-        ) from exc
-    return tmp_file, tmp_file
+        raise SkillZipPathError("无法读取当前会话的运行时配置。") from exc
 
-
-async def _download_sandbox_zip(booter: Any, remote_path: str, local_path: str) -> None:
-    try:
-        await booter.download_file(remote_path, local_path)
+    if runtime in ("local", "none"):
+        path = Path(zip_path)
+        if not path.is_absolute() or not path.is_file():
+            raise SkillZipPathError("请提供已有宿主 ZIP 文件的绝对路径。")
+        yield zip_path
         return
-    except Exception as exc:
-        if not _is_workspace_path_error(exc):
-            raise
+    if runtime != "sandbox":
+        raise SkillZipPathError("不支持当前会话的运行时，不能读取 ZIP。")
 
+    temp_root = Path(get_astrbot_temp_path())
+    temp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="skill_zip_", dir=temp_root) as tmp:
+        local_path = str(Path(tmp) / "download.zip")
         try:
-            fixed_path = await _prepare_workspace_download_path(booter, remote_path)
-        except Exception as fix_exc:
+            async with _SANDBOX_SYNC_LOCK:
+                booter = await computer_client.get_booter(star_ctx, umo)
+            await booter.download_file(zip_path, local_path)
+        except Exception as exc:
             raise SkillZipPathError(
-                f"沙盒 ZIP 路径不可访问: {remote_path}。"
-                "旧版 Shipyard 需要 workspace 内真实路径，但自动解析失败。"
-            ) from fix_exc
-        if not fixed_path or fixed_path == remote_path:
-            raise
-        try:
-            await booter.download_file(fixed_path, local_path)
-        except Exception as retry_exc:
-            raise SkillZipPathError(
-                f"沙盒 ZIP 文件下载失败: {remote_path}。"
-                "请将 ZIP 放在当前沙盒工作区内后再安装。"
-            ) from retry_exc
-
-
-def _is_workspace_path_error(exc: Exception) -> bool:
-    message = str(exc)
-    return (
-        "path must be within workspace" in message
-        or "Access denied" in message
-        or "Ship returned 403" in message
-    )
-
-
-async def _prepare_workspace_download_path(booter: Any, remote_path: str) -> str:
-    quoted_path = shlex.quote(remote_path)
-    copy_name = f"skill_install_{uuid.uuid4().hex[:8]}.zip"
-    quoted_copy_name = shlex.quote(copy_name)
-    command = (
-        "set -e; "
-        f"resolved=$(realpath {quoted_path}); "
-        'case "$resolved" in '
-        "*/workspace/*) printf '%s\\n' \"$resolved\" ;; "
-        f'*) cp "$resolved" {quoted_copy_name}; realpath {quoted_copy_name} ;; '
-        "esac"
-    )
-    result = await booter.shell.exec(command)
-    stdout = str(result.get("stdout") or result.get("output") or "").strip()
-    stderr = str(result.get("stderr") or result.get("error") or "").strip()
-    success = result.get("success")
-    if success is False or not stdout:
-        raise RuntimeError(
-            "无法解析沙盒 ZIP 路径" + (f": {stderr}" if stderr else f": {remote_path}")
-        )
-    return stdout.splitlines()[-1].strip()
+                "无法从当前会话的沙盒下载 ZIP，请检查文件路径和访问权限。"
+            ) from exc
+        yield local_path
 
 
 # ---------------------------------------------------------------------------
@@ -623,7 +577,10 @@ class DeleteSkillTool(FunctionTool):
             ):
                 return _err(ws_conflict)
             mgr.delete_skill(skill_name)
-            return _ok(message=f"已删除 Skill: {skill_name}。{_REFRESH_HINT}")
+            message = await sync_skill_change(
+                f"已删除 Skill: {skill_name}。{_REFRESH_HINT}"
+            )
+            return _ok(message=message)
         except PermissionError as exc:
             return _err(format_skill_permission_error(mgr, skill_name, "删除", exc))
         except Exception:
@@ -644,7 +601,6 @@ class InstallSkillTool(FunctionTool):
     description: str = (
         "从 ZIP 文件安装 Skill。需要管理员权限。"
         "ZIP 可包含单个顶层文件夹或在根目录直接包含 SKILL.md。"
-        "路径可以是本地绝对路径或沙盒路径（自动下载）。"
         "安装前进行静态扫描，所有结果均包含 scan 报告；阻断时不会安装。"
         "请按返回的 review_language 向用户说明审查结果。"
     )
@@ -656,7 +612,7 @@ class InstallSkillTool(FunctionTool):
             "properties": {
                 "zip_path": {
                     "type": "string",
-                    "description": "ZIP 文件路径（本地绝对路径或沙盒路径）",
+                    "description": _ZIP_PATH_HELP,
                 },
                 "skill_name_hint": {
                     "type": "string",
@@ -682,36 +638,27 @@ class InstallSkillTool(FunctionTool):
         if not zip_path:
             return json.dumps(failed_result("zip_path 不能为空。"), ensure_ascii=False)
 
-        tmp_file: str | None = None
         try:
-            actual_zip_path, tmp_file = await _resolve_zip_path(zip_path, context)
-            result = await self.installer.run(
-                _get_skill_manager(),
-                actual_zip_path,
-                skill_name_hint=skill_name_hint,
-                archive_name=Path(zip_path).name,
-            )
+            async with _resolve_zip_path(zip_path, context) as actual_zip_path:
+                result = await self.installer.run(
+                    _get_skill_manager(),
+                    actual_zip_path,
+                    skill_name_hint=skill_name_hint,
+                    archive_name=Path(zip_path).name,
+                )
             if result["ok"]:
-                _try_sync_to_sandboxes()
+                result["message"] = await sync_skill_change(result["message"])
             if self.reviewer is not None:
                 result = await self.reviewer.review(result)
             return json.dumps(result, ensure_ascii=False)
-        except SkillZipPathError:
+        except SkillZipPathError as exc:
             logger.exception("install_skill failed")
-            return json.dumps(
-                failed_result("无法取得 Skill ZIP 文件。"), ensure_ascii=False
-            )
+            return json.dumps(failed_result(str(exc)), ensure_ascii=False)
         except Exception:
             logger.exception("install_skill failed")
             return json.dumps(
                 failed_result("安装准备失败，请查看日志。"), ensure_ascii=False
             )
-        finally:
-            if tmp_file and os.path.exists(tmp_file):
-                try:
-                    os.remove(tmp_file)
-                except OSError:
-                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -741,7 +688,7 @@ class UpdateSkillFromZipTool(FunctionTool):
                 },
                 "zip_path": {
                     "type": "string",
-                    "description": "ZIP 文件的本地绝对路径",
+                    "description": _ZIP_PATH_HELP,
                 },
                 "confirm": {
                     "type": "boolean",
@@ -781,7 +728,6 @@ class UpdateSkillFromZipTool(FunctionTool):
         if not zip_path:
             return json.dumps(failed_result("zip_path 不能为空。"), ensure_ascii=False)
 
-        tmp_file: str | None = None
         try:
             mgr = _get_skill_manager()
             umo, star_ctx = _extract_session_scope(context)
@@ -796,31 +742,23 @@ class UpdateSkillFromZipTool(FunctionTool):
                     failed_result(ws_conflict, code="readonly_skill"),
                     ensure_ascii=False,
                 )
-            actual_zip_path, tmp_file = await _resolve_zip_path(zip_path, context)
-            result = await self.installer.run(
-                mgr,
-                actual_zip_path,
-                operation="replace",
-                skill_name=skill_name,
-            )
+            async with _resolve_zip_path(zip_path, context) as actual_zip_path:
+                result = await self.installer.run(
+                    mgr,
+                    actual_zip_path,
+                    operation="replace",
+                    skill_name=skill_name,
+                )
             if result["ok"]:
-                _try_sync_to_sandboxes()
+                result["message"] = await sync_skill_change(result["message"])
             if self.reviewer is not None:
                 result = await self.reviewer.review(result)
             return json.dumps(result, ensure_ascii=False)
-        except SkillZipPathError:
+        except SkillZipPathError as exc:
             logger.exception("update_skill_from_zip failed")
-            return json.dumps(
-                failed_result("无法取得 Skill ZIP 文件。"), ensure_ascii=False
-            )
+            return json.dumps(failed_result(str(exc)), ensure_ascii=False)
         except Exception:
             logger.exception("update_skill_from_zip failed")
             return json.dumps(
                 failed_result("更新准备失败，请查看日志。"), ensure_ascii=False
             )
-        finally:
-            if tmp_file and os.path.exists(tmp_file):
-                try:
-                    os.remove(tmp_file)
-                except OSError:
-                    pass

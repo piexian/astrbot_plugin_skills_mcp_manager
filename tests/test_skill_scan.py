@@ -306,11 +306,13 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 self.manager,
                 "install_skill_from_zip",
                 side_effect=OSError("disk failed"),
-            ),
+            ) as install,
             self.assertLogs("astrbot", level="ERROR"),
         ):
             result = await self.installer.run(self.manager, path)
         self.assertFalse(result["ok"])
+        install.assert_called_once()
+        self.assertEqual(install.call_args.kwargs, {"overwrite": False})
         self.assertEqual(result["operation_status"], "failed")
         self.assertEqual(result["scan"]["status"], "complete")
         self.assertEqual(result["scan"]["decision"], "allow")
@@ -346,17 +348,6 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((target / "SKILL.md").read_text(), "Replacement")
         self.assertFalse((target / "run.sh").exists())
         self.assertFalse(self.manager.active["demo"])
-
-    async def test_legacy_install_signature_works_without_retrying_exceptions(self):
-        class Legacy:
-            skills_root = self.skills
-
-            def install_skill_from_zip(self, path):
-                return "demo"
-
-        source = self.archive({"demo/SKILL.md": "Normal"})
-        result = await self.installer.run(Legacy(), source)
-        self.assertTrue(result["ok"])
 
     async def test_failed_rollback_retains_backup_outside_skill_root(self):
         self.installed()
