@@ -12,7 +12,7 @@ Use this skill when the user asks to list, enable, disable, install, delete, or 
 ## Important Rules
 
 1. Listing tools are safe to call directly.
-2. Mutating operations require an admin user. If a tool returns a permission error, tell the user they must configure the sender as an admin in AstrBot.
+2. All other management tools, including `get_mcp_server_config`, require administrator permission for this invocation. Report a denial for the current call.
 3. Destructive operations require explicit confirmation through `confirm=true`.
 4. Skill and MCP changes affect the next request because the current tool set is a snapshot. After a successful change, tell the user to send a new message to refresh available tools.
 5. MCP add/update operations test the connection before saving. If the test fails, do not claim the server was added or updated.
@@ -30,7 +30,7 @@ Use this skill when the user asks to list, enable, disable, install, delete, or 
 
 | Tool | Purpose |
 |------|---------|
-| `list_skills` | List available Skills and their active state. |
+| `list_skills` | Show the management inventory, including disabled Skills. |
 | `enable_skill` | Enable a Skill. |
 | `disable_skill` | Disable a Skill. |
 | `delete_skill` | Delete a Skill. Requires `confirm=true`. |
@@ -41,8 +41,8 @@ Use this skill when the user asks to list, enable, disable, install, delete, or 
 
 | Tool | Purpose |
 |------|---------|
-| `list_mcp_servers` | List configured MCP servers and runtime state. |
-| `get_mcp_server_config` | Show one MCP server config with sensitive values masked. |
+| `list_mcp_servers` | List server switches, runtime status, transport and registered tool names. |
+| `get_mcp_server_config` | Show the same summary for one server and its redacted configuration. |
 | `enable_mcp_server` | Enable and connect a configured MCP server. |
 | `disable_mcp_server` | Disable and disconnect a configured MCP server. |
 | `add_mcp_server` | Add a new MCP server after connection testing. |
@@ -53,7 +53,7 @@ Use this skill when the user asks to list, enable, disable, install, delete, or 
 
 ### `list_skills`
 
-Call this when the user asks which Skills exist.
+Use `skill_name` for either an exact `resource_key` from this inventory or a unique name. If the name is shared, ask which key to use. `active` is the global switch for a local or plugin Skill; workspace entries indicate discovery only. AstrBot supplies this request's available Skills and paths separately.
 
 ```json
 {}
@@ -68,6 +68,7 @@ Typical result:
     "skills": [
       {
         "name": "web-search",
+        "resource_key": "skills/web-search",
         "description": "Search the web",
         "active": true,
         "source_type": "local_only",
@@ -87,12 +88,12 @@ Typical result:
 ### `disable_skill`
 
 ```json
-{"skill_name": "web-search"}
+{"skill_name": "skills/web-search"}
 ```
 
 ### `delete_skill`
 
-Only call this after the user explicitly confirms deletion.
+Only delete a local Skill after explicit confirmation. AstrBot also protects local Skills whose name is shared by a plugin Skill.
 
 ```json
 {"skill_name": "old-skill", "confirm": true}
@@ -108,17 +109,18 @@ Use this to install a Skill from a ZIP path.
 {"zip_path": "/tmp/my-skill.zip", "skill_name_hint": "my-skill"}
 ```
 
-`zip_path` may be:
+Both ZIP tools use the current session's runtime:
 
-- A host absolute path.
-- A sandbox path, when AstrBot is running with a sandbox runtime. The tool downloads it to the host before installing.
+- `sandbox`: use a path accessible to this sandbox. If access is denied, do not retry through the shell or a host path.
+- `local` or `none`: use an existing absolute host ZIP path supplied by the administrator.
 
 The ZIP may contain either a single top-level Skill directory or `SKILL.md` directly at the ZIP root.
-The plugin scans the candidate bundle before installing. Existing names must be updated explicitly. All outcomes include `scan`; use `ok` and `operation_status` to determine whether installation actually completed.
+Installation creates a new local Skill; it never replaces an existing local directory or modifies a same-named plugin or workspace Skill. Use `ok` and `operation_status` alongside the `scan` report.
+Installation, updates and deletion wait for AstrBot's best-effort sync to active sandboxes. Report the local result; individual sandbox failures are logged by AstrBot.
 
 ### `update_skill_from_zip`
 
-Use this to replace an existing Skill with a ZIP archive.
+Use this to replace an existing local Skill. If another source shares its name, pass the local `resource_key`.
 
 ```json
 {"skill_name": "my-skill", "zip_path": "/tmp/my-skill.zip", "confirm": true}
@@ -129,67 +131,16 @@ Updates are scanned before replacement and retain the previous active/disabled s
 
 ## Skill File Inspection and Editing
 
-AstrBot now provides built-in file tools. Use them instead of plugin-specific Skill file tools.
+Use the exact name and `SKILL.md` path in the skill list AstrBot supplies to the current session. If the Skill is not listed there, the session has no path for it; do not guess a host or sandbox path.
 
-Before reading or editing Skill files, check whether the file tools are available in the current tool list. The expected tools are:
+- Read the listed file with `astrbot_file_read_tool`. Use `astrbot_grep_tool` to search within its directory.
+- For a writable Skill, use `astrbot_file_edit_tool` for targeted changes. Use `astrbot_file_write_tool` only to create or explicitly replace a whole file.
 
-- `astrbot_grep_tool`
-- `astrbot_file_read_tool`
-- `astrbot_file_write_tool`
-- `astrbot_file_edit_tool`
-
-If these tools are missing, do not pretend you can inspect or edit files. Tell the user to enable AstrBot Computer Use:
-
-1. Open AstrBot WebUI.
-2. Go to `Configuration -> General Configuration -> Computer Use`.
-3. Set `Computer Use Runtime` to `local` or `sandbox`, not `none`.
-4. If admin permission is required, configure the user's admin ID under `Configuration -> Other Configuration -> Admin ID`. The user can send `/sid` to get their ID.
-5. Ask the user to send a new message after saving the configuration so the tool set refreshes.
-
-Official documentation: `https://docs.astrbot.app/use/computer.html`
-
-Preferred workflow:
-
-1. Call `list_skills` to identify the Skill name and confirm it exists.
-2. Use the `path` returned by `list_skills` as the source of truth.
-3. In `local` runtime, local Skills usually live under host `data/skills/<skill-name>/SKILL.md`.
-4. In `sandbox` runtime, file tools operate inside the sandbox filesystem. They cannot directly read the host `data/skills` path. AstrBot syncs local Skills into the sandbox, usually under `skills/<skill-name>/SKILL.md`, and `list_skills` may return the exact sandbox path such as `/workspace/skills/<skill-name>/SKILL.md`.
-5. Use `astrbot_grep_tool` to search near the returned path when you need to locate files or text.
-6. Use `astrbot_file_read_tool` to inspect a specific file.
-7. Use `astrbot_file_edit_tool` for targeted edits.
-8. Use `astrbot_file_write_tool` only when creating or replacing a whole file is explicitly intended.
-
-Local runtime examples:
-
-```json
-{"pattern": "description:", "path": "data/skills/my-skill/SKILL.md"}
-```
-
-```json
-{"path": "data/skills/my-skill/SKILL.md"}
-```
-
-```json
-{
-  "path": "data/skills/my-skill/SKILL.md",
-  "old": "description: Old description",
-  "new": "description: New description"
-}
-```
-
-Sandbox runtime examples:
-
-```json
-{"pattern": "description:", "path": "skills/my-skill/SKILL.md"}
-```
-
-```json
-{"path": "skills/my-skill/SKILL.md"}
-```
-
-When paths are relative in local runtime, AstrBot resolves them under the user workspace. If `data/skills/...` does not work in local mode, use the absolute host path returned by `list_skills` or shown by file-tool output. In sandbox mode, prefer the synced sandbox path returned by `list_skills`; do not use host `data/skills/...`.
+If the required file tool is missing, open `Config → AI → Capabilities → Agent Computer Use`, choose `local` or `sandbox`, save, and send a new message. See the [Computer Use documentation](https://docs.astrbot.app/en/use/astrbot-agent-sandbox.html).
 
 ## MCP Server Management
+
+For `/mcp add` and `/mcp update`, the initiating message must identify the sender and have administrator permission. Only the initiator can reply in the original conversation; a reply without administrator permission cancels the operation. The update prompt names the server without displaying its existing configuration.
 
 ### `list_mcp_servers`
 
@@ -197,7 +148,19 @@ When paths are relative in local runtime, AstrBot resolves them under the user w
 {}
 ```
 
-Use this first when the user refers to an MCP server by function rather than exact name.
+Use this when the user refers to a server by function rather than exact name. The public list omits configuration values.
+
+Example server entry in `data.servers`:
+
+```json
+{
+  "name": "weather", "active": true, "status": "running", "transport": "auto",
+  "tools": ["forecast"],
+  "model_tools": [{"raw_name": "forecast", "model_name": "mcp__weather__forecast"}]
+}
+```
+
+`active` is the configuration switch and defaults to true. `status` is `running` only when AstrBot lists a runtime for the server. For a URL, `transport` takes precedence over `type`; `auto` means neither was specified. `tools` lists server-reported names. Use the returned `model_name` for a registered tool only if it is available to the current request; do not construct it from the server or raw name.
 
 ### `get_mcp_server_config`
 
@@ -205,7 +168,7 @@ Use this first when the user refers to an MCP server by function rather than exa
 {"server_name": "weather"}
 ```
 
-Use this before updating an existing MCP server. Sensitive values are masked, so ask the user for replacement secrets when needed.
+This adds `data.config` to the server summary. URLs, `args`, `headers`, `env` and credential values appear as `"***"`; do not submit these placeholders in an update.
 
 ### `enable_mcp_server`
 
@@ -284,6 +247,8 @@ Full replacement example:
 
 If the plugin config enables diff mode, call the tool with `target_content` and `replacement_content` instead of `config`.
 
+If the server changed while waiting, read its configuration again before retrying. On a switch or save failure, report the disk and connection outcomes returned by the tool.
+
 ### `remove_mcp_server`
 
 Only call this after explicit user confirmation.
@@ -298,7 +263,7 @@ Only call this after explicit user confirmation.
 
 1. Call `list_skills`.
 2. Call `list_mcp_servers`.
-3. Summarize active, disabled, and unavailable items.
+3. Report global Skill switches, discovered workspace Skills, and MCP server status separately.
 
 ### User asks: "Disable the weather tool"
 
@@ -309,32 +274,20 @@ Only call this after explicit user confirmation.
 
 ### User asks: "Change this Skill description"
 
-1. Call `list_skills`.
-2. Use `astrbot_file_read_tool` on `data/skills/<skill-name>/SKILL.md`.
+1. Find the Skill in the current session's skill list.
+2. Read its listed `SKILL.md` path with `astrbot_file_read_tool`.
 3. Use `astrbot_file_edit_tool` to replace only the relevant description line.
 4. Tell the user the change affects the next request.
 
 ### User asks: "Install this Skill from a URL"
 
-In sandbox runtime:
-
-```json
-{"command": "curl -L -o skill.zip https://example.com/my-skill.zip"}
-```
-
-Then:
-
-```json
-{"zip_path": "skill.zip", "skill_name_hint": "my-skill"}
-```
-
-In local runtime, download to a host path first, then call `install_skill` with that path.
+Use `/skill install <link> [skill-name]` for a supported HTTPS link. The plugin downloads and scans the candidate, shows the report, and waits for the initiating administrator's exact confirmation in the same conversation before installing. For an existing ZIP, use `install_skill` and report its scan decision and operation result.
 
 ### User asks: "Update an MCP API key"
 
 1. Call `get_mcp_server_config`.
-2. Ask the user for the new secret if it is not already provided.
-3. Build the full new config without exposing the secret in the final answer.
+2. For a full replacement, use the administrator's complete configuration. In diff mode, use an original fragment supplied by the administrator, not the masked display.
+3. Keep credentials out of the response.
 4. Call `update_mcp_server`.
 5. Tell the user to send a new message to refresh tools.
 
@@ -348,10 +301,11 @@ All lifecycle tools return JSON-like results:
 
 Common errors:
 
-- Permission denied: the sender is not an AstrBot admin.
-- Invalid name: the Skill or MCP server name does not match allowed characters.
+- Permission denied: this invocation lacks administrator permission.
+- Invalid name: use a valid local Skill name or the exact, nonblank printable MCP server name, including any spaces.
+- Ambiguous Skill name: show the returned keys and ask which source to manage.
 - Not found: the target Skill or MCP server does not exist.
-- Duplicate target: a Skill or MCP server with that name already exists.
+- Duplicate target: the local Skill directory or MCP server already exists.
 - Connection test failed: the MCP server config is invalid or unreachable.
 - Confirmation required: a destructive operation was called without `confirm=true`.
 

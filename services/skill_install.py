@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
 import os
 import re
 import shutil
@@ -532,15 +531,9 @@ class SkillInstallService:
                     with zipfile.ZipFile(snapshot, "w", zipfile.ZIP_STORED) as zf:
                         for name, content in files.items():
                             zf.writestr(name, content)
-                    kwargs = (
-                        {"overwrite": False}
-                        if "overwrite"
-                        in inspect.signature(manager.install_skill_from_zip).parameters
-                        else {}
-                    )
                     writing = True
                     installed_name = manager.install_skill_from_zip(
-                        str(snapshot), **kwargs
+                        str(snapshot), overwrite=False
                     )
                 for name in prepared.targets:
                     installed_dir = _target(root, name)
