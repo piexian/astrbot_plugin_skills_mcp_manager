@@ -41,8 +41,8 @@ Use this skill when the user asks to list, enable, disable, install, delete, or 
 
 | Tool | Purpose |
 |------|---------|
-| `list_mcp_servers` | List configured MCP servers and runtime state. |
-| `get_mcp_server_config` | Show one MCP server config with sensitive values masked. |
+| `list_mcp_servers` | List server switches, runtime status, transport and registered tool names. |
+| `get_mcp_server_config` | Show the same summary for one server and its redacted configuration. |
 | `enable_mcp_server` | Enable and connect a configured MCP server. |
 | `disable_mcp_server` | Disable and disconnect a configured MCP server. |
 | `add_mcp_server` | Add a new MCP server after connection testing. |
@@ -148,7 +148,19 @@ For `/mcp add` and `/mcp update`, the initiating message must identify the sende
 {}
 ```
 
-Use this first when the user refers to an MCP server by function rather than exact name.
+Use this when the user refers to a server by function rather than exact name. The public list omits configuration values.
+
+Example server entry in `data.servers`:
+
+```json
+{
+  "name": "weather", "active": true, "status": "running", "transport": "auto",
+  "tools": ["forecast"],
+  "model_tools": [{"raw_name": "forecast", "model_name": "mcp__weather__forecast"}]
+}
+```
+
+`active` is the configuration switch and defaults to true. `status` is `running` only when AstrBot lists a runtime for the server. For a URL, `transport` takes precedence over `type`; `auto` means neither was specified. `tools` lists server-reported names. Use the returned `model_name` for a registered tool only if it is available to the current request; do not construct it from the server or raw name.
 
 ### `get_mcp_server_config`
 
@@ -156,7 +168,7 @@ Use this first when the user refers to an MCP server by function rather than exa
 {"server_name": "weather"}
 ```
 
-Use this before updating an existing MCP server. Sensitive values are masked, so ask the user for replacement secrets when needed.
+This adds `data.config` to the server summary. URLs, `args`, `headers`, `env` and credential values appear as `"***"`; do not submit these placeholders in an update.
 
 ### `enable_mcp_server`
 
@@ -235,6 +247,8 @@ Full replacement example:
 
 If the plugin config enables diff mode, call the tool with `target_content` and `replacement_content` instead of `config`.
 
+If the server changed while waiting, read its configuration again before retrying. On a switch or save failure, report the disk and connection outcomes returned by the tool.
+
 ### `remove_mcp_server`
 
 Only call this after explicit user confirmation.
@@ -272,8 +286,8 @@ Use `/skill install <link> [skill-name]` for a supported HTTPS link. The plugin 
 ### User asks: "Update an MCP API key"
 
 1. Call `get_mcp_server_config`.
-2. Ask the user for the new secret if it is not already provided.
-3. Build the full new config without exposing the secret in the final answer.
+2. For a full replacement, use the administrator's complete configuration. In diff mode, use an original fragment supplied by the administrator, not the masked display.
+3. Keep credentials out of the response.
 4. Call `update_mcp_server`.
 5. Tell the user to send a new message to refresh tools.
 
@@ -288,7 +302,7 @@ All lifecycle tools return JSON-like results:
 Common errors:
 
 - Permission denied: this invocation lacks administrator permission.
-- Invalid name: the new local Skill or MCP server name does not match the allowed characters.
+- Invalid name: use a valid local Skill name or the exact, nonblank printable MCP server name, including any spaces.
 - Ambiguous Skill name: show the returned keys and ask which source to manage.
 - Not found: the target Skill or MCP server does not exist.
 - Duplicate target: the local Skill directory or MCP server already exists.

@@ -3,34 +3,36 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from astrbot.api import FunctionTool, logger
+from astrbot.api import FunctionTool
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import ToolExecResult
 from astrbot.core.astr_agent_context import AstrAgentContext
 from astrbot.core.provider.func_tool_manager import FunctionToolManager
 
-from .utils import MAX_DIFF_TARGET_LEN, admin_permission_error, mask_sensitive
+from ..services.mcp_management import (
+    McpAction,
+    McpManagement,
+    McpManagementError,
+    current_server,
+    get_query_manager,
+    list_server_summaries,
+    server_details,
+    valid_mcp_name,
+)
+from .utils import MAX_DIFF_TARGET_LEN, admin_permission_error
 
 _REFRESH_HINT = (
     "提示: 本次会话工具集为快照，变更需下一次请求生效；请发送一条新消息刷新。"
 )
-_MCP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _validate_mcp_name(name: str) -> str | None:
     """Return an error JSON string if MCP server name is invalid, else None."""
-    if not name or not _MCP_NAME_RE.fullmatch(name):
-        return json.dumps(
-            {
-                "ok": False,
-                "error": f"无效的 MCP 服务器名称: '{name}'。只允许字母、数字、点、横线、下划线。",
-            },
-            ensure_ascii=False,
-        )
+    if not valid_mcp_name(name):
+        return _err("MCP 名称必须是非空的可显示文本。")
     return None
 
 
@@ -53,17 +55,27 @@ def _get_tool_mgr(
     return context.context.context.get_llm_tool_manager()
 
 
-def _rollback_mcp_server(tool_mgr: FunctionToolManager, name: str) -> bool:
-    """Remove a server entry from config as rollback."""
-    try:
-        config = tool_mgr.load_mcp_config()
-        if name in config.get("mcpServers", {}):
-            config["mcpServers"].pop(name)
-            return tool_mgr.save_mcp_config(config)
-        return True
-    except Exception:
-        logger.exception(f"MCP rollback failed for {name}")
-        return False
+@dataclass
+class _McpWriteTool(FunctionTool):
+    management: McpManagement = field(default_factory=McpManagement, repr=False)
+
+    async def _change(
+        self,
+        context: ContextWrapper[AstrAgentContext],
+        action: McpAction,
+        name: str,
+        config: dict | None = None,
+        *,
+        expected: dict | None = None,
+        match_info: dict | None = None,
+    ) -> ToolExecResult:
+        try:
+            message = await self.management.change(
+                _get_tool_mgr(context), action, name, config, expected=expected
+            )
+        except McpManagementError as exc:
+            return _err(str(exc))
+        return _ok(data=match_info, message=f"{message}。{_REFRESH_HINT}")
 
 
 # ---------------------------------------------------------------------------
@@ -77,8 +89,8 @@ class ListMcpServersTool(FunctionTool):
 
     name: str = "list_mcp_servers"
     description: str = (
-        "列出所有已配置的 MCP 服务器。返回每个 MCP 服务器的名称、激活状态和运行状态。"
-        "无需管理员权限。"
+        "列出 MCP 服务器的配置开关、运行状态、传输方式、服务器工具原名及宿主注册的模型工具名。"
+        "无需管理员权限；当前人格能否调用这些工具取决于本次请求的工具集。"
     )
     parameters: dict = field(
         default_factory=lambda: {
@@ -92,47 +104,11 @@ class ListMcpServersTool(FunctionTool):
         self, context: ContextWrapper[AstrAgentContext], **kwargs: Any
     ) -> ToolExecResult:
         try:
-            tool_mgr = _get_tool_mgr(context)
-            config = tool_mgr.load_mcp_config()
-            runtime = tool_mgr.mcp_server_runtime_view
-
-            servers = []
-            for sname, cfg in config.get("mcpServers", {}).items():
-                if not isinstance(cfg, dict):
-                    continue
-                active = cfg.get("active", True)
-                is_running = sname in runtime
-
-                server_info: dict[str, Any] = {
-                    "name": sname,
-                    "active": active,
-                    "status": (
-                        "running"
-                        if is_running
-                        else ("enabled" if active else "disabled")
-                    ),
-                }
-
-                # Add tool names if running
-                if is_running:
-                    rt = runtime[sname]
-                    mcp_client = rt.client
-                    server_info["tools"] = [t.name for t in mcp_client.tools]
-                else:
-                    server_info["tools"] = []
-
-                # Add transport info (non-sensitive)
-                if "command" in cfg:
-                    server_info["transport"] = "stdio"
-                elif "url" in cfg:
-                    server_info["transport"] = cfg.get("transport", "sse")
-
-                servers.append(server_info)
-
-            return _ok(data={"servers": servers})
-        except Exception:
-            logger.exception("list_mcp_servers failed")
-            return _err("列出 MCP 服务器失败，请稍后重试。")
+            manager = get_query_manager(context.context.context)
+            servers = list_server_summaries(manager)
+        except McpManagementError as exc:
+            return _err(str(exc))
+        return _ok(data={"servers": servers})
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +122,8 @@ class GetMcpServerConfigTool(FunctionTool):
 
     name: str = "get_mcp_server_config"
     description: str = (
-        "获取指定 MCP 服务器的详细配置信息。需要管理员权限。敏感信息会被脱敏。"
+        "管理员可查看 MCP 服务器状态、脱敏配置和已注册工具的原名与模型工具名。"
+        "当前人格能否调用这些工具，以本次请求的工具集为准。"
     )
     parameters: dict = field(
         default_factory=lambda: {
@@ -172,35 +149,11 @@ class GetMcpServerConfigTool(FunctionTool):
         if err := _validate_mcp_name(server_name):
             return err
         try:
-            tool_mgr = _get_tool_mgr(context)
-            config = tool_mgr.load_mcp_config()
-            servers = config.get("mcpServers", {})
-
-            if server_name not in servers:
-                return _err(f"MCP 服务器不存在: {server_name}")
-
-            server_config = servers[server_name]
-            runtime = tool_mgr.mcp_server_runtime_view
-            is_running = server_name in runtime
-            active = server_config.get("active", True)
-
-            result: dict[str, Any] = {
-                "name": server_name,
-                "active": active,
-                "status": (
-                    "running" if is_running else ("enabled" if active else "disabled")
-                ),
-                "config": mask_sensitive(server_config),
-            }
-
-            if is_running:
-                rt = runtime[server_name]
-                result["tools"] = [t.name for t in rt.client.tools]
-
-            return _ok(data=result)
-        except Exception:
-            logger.exception("get_mcp_server_config failed")
-            return _err("获取配置失败，请稍后重试。")
+            manager = get_query_manager(context.context.context)
+            details = server_details(manager, server_name)
+        except McpManagementError as exc:
+            return _err(str(exc))
+        return _ok(data=details)
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +162,7 @@ class GetMcpServerConfigTool(FunctionTool):
 
 
 @dataclass
-class EnableMcpServerTool(FunctionTool):
+class EnableMcpServerTool(_McpWriteTool):
     """Enable a specified MCP server."""
 
     name: str = "enable_mcp_server"
@@ -237,37 +190,7 @@ class EnableMcpServerTool(FunctionTool):
     ) -> ToolExecResult:
         if err := admin_permission_error(context):
             return _err(err)
-        if err := _validate_mcp_name(server_name):
-            return err
-        try:
-            tool_mgr = _get_tool_mgr(context)
-            config = tool_mgr.load_mcp_config()
-            servers = config.get("mcpServers", {})
-
-            if server_name not in servers:
-                return _err(f"MCP 服务器不存在: {server_name}")
-
-            server_config = servers[server_name]
-
-            # Connect first, then persist on success
-            await tool_mgr.enable_mcp_server(server_name, server_config, timeout=30)
-
-            server_config["active"] = True
-            config["mcpServers"][server_name] = server_config
-            if not tool_mgr.save_mcp_config(config):
-                logger.error(
-                    f"enable_mcp_server: save_mcp_config failed for {server_name}"
-                )
-                return _err("已启用但保存配置失败，重启后需要手动重新启用。")
-
-            return _ok(message=f"已启用 MCP 服务器: {server_name}。{_REFRESH_HINT}")
-        except TimeoutError:
-            return _err(
-                f"启用 MCP 服务器 {server_name} 超时。请检查服务器配置和可用性。"
-            )
-        except Exception:
-            logger.exception("enable_mcp_server failed")
-            return _err("启用失败。请检查服务器配置和可用性。")
+        return await self._change(context, "enable", server_name)
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +199,7 @@ class EnableMcpServerTool(FunctionTool):
 
 
 @dataclass
-class DisableMcpServerTool(FunctionTool):
+class DisableMcpServerTool(_McpWriteTool):
     """Disable a specified MCP server."""
 
     name: str = "disable_mcp_server"
@@ -304,34 +227,7 @@ class DisableMcpServerTool(FunctionTool):
     ) -> ToolExecResult:
         if err := admin_permission_error(context):
             return _err(err)
-        if err := _validate_mcp_name(server_name):
-            return err
-        try:
-            tool_mgr = _get_tool_mgr(context)
-            config = tool_mgr.load_mcp_config()
-            servers = config.get("mcpServers", {})
-
-            if server_name not in servers:
-                return _err(f"MCP 服务器不存在: {server_name}")
-
-            # Stop runtime first, then persist on success
-            if server_name in tool_mgr.mcp_server_runtime_view:
-                await tool_mgr.disable_mcp_server(server_name, timeout=10)
-
-            # Update config after successful disable
-            servers[server_name]["active"] = False
-            if not tool_mgr.save_mcp_config(config):
-                logger.error(
-                    f"disable_mcp_server: save_mcp_config failed for {server_name}"
-                )
-                return _err("已禁用但保存配置失败，重启后需要手动重新禁用。")
-
-            return _ok(message=f"已禁用 MCP 服务器: {server_name}。{_REFRESH_HINT}")
-        except TimeoutError:
-            return _err(f"禁用 MCP 服务器 {server_name} 超时。")
-        except Exception:
-            logger.exception("disable_mcp_server failed")
-            return _err("禁用失败。请稍后重试。")
+        return await self._change(context, "disable", server_name)
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +236,7 @@ class DisableMcpServerTool(FunctionTool):
 
 
 @dataclass
-class AddMcpServerTool(FunctionTool):
+class AddMcpServerTool(_McpWriteTool):
     """Add a new MCP server configuration."""
 
     name: str = "add_mcp_server"
@@ -360,8 +256,8 @@ class AddMcpServerTool(FunctionTool):
                 "config": {
                     "type": "object",
                     "description": (
-                        "MCP 服务器配置。stdio 方式需要 command 和 args 字段，"
-                        "sse/streamable_http 方式需要 url 和 transport 字段。"
+                        "本地 stdio 使用 command 和可选的 args。HTTP 服务使用 url；"
+                        "可用 transport 或 type 指定传输方式，省略时由宿主选择。"
                         "可选 env（环境变量）和 headers（请求头）。"
                     ),
                 },
@@ -379,51 +275,7 @@ class AddMcpServerTool(FunctionTool):
     ) -> ToolExecResult:
         if err := admin_permission_error(context):
             return _err(err)
-        if err := _validate_mcp_name(server_name):
-            return err
-        if not config or not isinstance(config, dict):
-            return _err("config 不能为空，必须是一个 JSON 对象。")
-
-        try:
-            tool_mgr = _get_tool_mgr(context)
-            mcp_config = tool_mgr.load_mcp_config()
-
-            if server_name in mcp_config.get("mcpServers", {}):
-                return _err(
-                    f"MCP 服务器 '{server_name}' 已存在。请使用 update_mcp_server 更新。"
-                )
-
-            # Test connection first
-            try:
-                await tool_mgr.test_mcp_server_connection(config)
-            except Exception as e:
-                logger.exception("MCP connection test failed")
-                return _err(f"连接测试失败: {e}")
-
-            # Save config
-            config["active"] = True
-            mcp_config.setdefault("mcpServers", {})[server_name] = config
-            if not tool_mgr.save_mcp_config(mcp_config):
-                logger.error(
-                    f"add_mcp_server: save_mcp_config failed for {server_name}"
-                )
-                return _err("保存配置失败。")
-
-            # Enable the server
-            try:
-                await tool_mgr.enable_mcp_server(server_name, config, timeout=30)
-            except TimeoutError:
-                _rollback_mcp_server(tool_mgr, server_name)
-                return _err(f"启用 MCP 服务器 {server_name} 超时，已回滚配置。")
-            except Exception as e:
-                logger.exception("MCP activation failed")
-                _rollback_mcp_server(tool_mgr, server_name)
-                return _err(f"启用 MCP 服务器 {server_name} 失败: {e}。已回滚配置。")
-
-            return _ok(message=f"MCP 服务器 '{server_name}' 添加成功！{_REFRESH_HINT}")
-        except Exception:
-            logger.exception("add_mcp_server failed")
-            return _err("添加失败。请检查配置格式和服务器可用性。")
+        return await self._change(context, "add", server_name, config)
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +284,7 @@ class AddMcpServerTool(FunctionTool):
 
 _MCP_FULL_REPLACE_DESC = (
     "更新已存在的 MCP 服务器配置（全量替换模式）。需要管理员权限。"
-    "会先测试新配置，成功后禁用旧配置，保存并启用新配置。"
+    "先测试连接，按新配置启停服务，成功后保存。"
 )
 _MCP_FULL_REPLACE_PARAMS: dict = {
     "type": "object",
@@ -478,7 +330,7 @@ _MCP_DIFF_PARAMS: dict = {
 
 
 @dataclass
-class UpdateMcpServerTool(FunctionTool):
+class UpdateMcpServerTool(_McpWriteTool):
     """Update an existing MCP server configuration."""
 
     name: str = "update_mcp_server"
@@ -508,100 +360,21 @@ class UpdateMcpServerTool(FunctionTool):
         if err := _validate_mcp_name(server_name):
             return err
 
+        if not self.diff_mode:
+            return await self._change(context, "update", server_name, config)
+
         try:
-            tool_mgr = _get_tool_mgr(context)
-            mcp_config = tool_mgr.load_mcp_config()
-            servers = mcp_config.get("mcpServers", {})
-
-            if server_name not in servers:
-                return _err(f"MCP 服务器不存在: {server_name}")
-
-            old_config = servers[server_name]
-
-            if self.diff_mode:
-                new_config, match_info = self._resolve_diff(
-                    old_config, target_content, replacement_content
-                )
-                if isinstance(new_config, str):
-                    # Error message returned
-                    return _err(new_config)
-                config = new_config
-            else:
-                if not config or not isinstance(config, dict):
-                    return _err("config 不能为空，必须是一个 JSON 对象。")
-
-            # Preserve active state if not specified
-            if "active" not in config:
-                config["active"] = old_config.get("active", True)
-
-            # Test connection with new config
-            try:
-                await tool_mgr.test_mcp_server_connection(config)
-            except Exception as e:
-                logger.exception("MCP update connection test failed")
-                return _err(f"新配置连接测试失败: {e}")
-
-            # Disable old server if running
-            was_active = old_config.get("active", True)
-            was_running = server_name in tool_mgr.mcp_server_runtime_view
-            if was_active and was_running:
-                try:
-                    await tool_mgr.disable_mcp_server(server_name, timeout=10)
-                except Exception:
-                    logger.warning("MCP recovery failed", exc_info=True)
-
-            # Save new config
-            mcp_config["mcpServers"][server_name] = config
-            if not tool_mgr.save_mcp_config(mcp_config):
-                # Rollback: restore old config
-                mcp_config["mcpServers"][server_name] = old_config
-                if not tool_mgr.save_mcp_config(mcp_config):
-                    logger.error(
-                        f"update_mcp_server: rollback save also failed for {server_name}"
-                    )
-                    return _err("保存配置失败，且回滚也未成功，请手动检查配置文件。")
-                if was_running:
-                    try:
-                        await tool_mgr.enable_mcp_server(
-                            server_name, old_config, timeout=30
-                        )
-                    except Exception:
-                        logger.warning("MCP recovery failed", exc_info=True)
-                return _err("保存配置失败，已回滚旧配置。")
-
-            # Re-enable with new config if should be active
-            if config.get("active", True):
-                try:
-                    await tool_mgr.enable_mcp_server(server_name, config, timeout=30)
-                except Exception:
-                    # Rollback: restore old config and re-enable
-                    logger.exception(
-                        "MCP update activation failed; restoring old configuration"
-                    )
-                    mcp_config["mcpServers"][server_name] = old_config
-                    if not tool_mgr.save_mcp_config(mcp_config):
-                        logger.error(
-                            f"update_mcp_server: rollback save failed for {server_name}"
-                        )
-                        return _err(
-                            "启用新配置失败，且回滚也未成功，请手动检查配置文件。"
-                        )
-                    if was_running:
-                        try:
-                            await tool_mgr.enable_mcp_server(
-                                server_name, old_config, timeout=30
-                            )
-                        except Exception:
-                            logger.warning("MCP recovery failed", exc_info=True)
-                    return _err("启用新配置失败，已回滚旧配置。请检查配置。")
-
-            msg = f"MCP 服务器 '{server_name}' 更新成功！{_REFRESH_HINT}"
-            if self.diff_mode and match_info:
-                return _ok(data=match_info, message=msg)
-            return _ok(message=msg)
-        except Exception:
-            logger.exception("update_mcp_server failed")
-            return _err("更新失败。请检查配置格式和服务器可用性。")
+            old = current_server(_get_tool_mgr(context), server_name)
+        except McpManagementError as exc:
+            return _err(str(exc))
+        config, match_info = self._resolve_diff(
+            old, target_content, replacement_content
+        )
+        if isinstance(config, str):
+            return _err(config)
+        return await self._change(
+            context, "update", server_name, config, expected=old, match_info=match_info
+        )
 
     def _resolve_diff(
         self,
@@ -609,9 +382,13 @@ class UpdateMcpServerTool(FunctionTool):
         target_content: str,
         replacement_content: str,
     ) -> tuple[dict | str, dict | None]:
-        """Apply diff to the JSON string of old_config. Returns (new_config, match_info) or (error_msg, None)."""
+        """Replace one matching fragment and validate the resulting config object."""
         import difflib
 
+        if not isinstance(target_content, str) or not isinstance(
+            replacement_content, str
+        ):
+            return "差异替换的两个片段都必须是文本。", None
         if not target_content:
             return "target_content 不能为空。", None
 
@@ -623,14 +400,19 @@ class UpdateMcpServerTool(FunctionTool):
         config_text = json.dumps(old_config, ensure_ascii=False, indent=2)
         threshold = self.diff_match_threshold / 100.0
 
+        def parsed(text: str, match_ratio: int) -> tuple[dict | str, dict | None]:
+            try:
+                result = json.loads(text)
+            except (ValueError, RecursionError):
+                return "替换后 JSON 格式无效。", None
+            if not isinstance(result, dict) or not result:
+                return "替换后的配置必须是非空 JSON 对象。", None
+            return result, {"match_ratio": match_ratio}
+
         # Try exact match first (fast path)
         if target_content in config_text:
             new_text = config_text.replace(target_content, replacement_content, 1)
-            try:
-                new_config = json.loads(new_text)
-            except json.JSONDecodeError as e:
-                return f"替换后 JSON 格式无效: {e}", None
-            return new_config, {"match_ratio": 100}
+            return parsed(new_text, 100)
 
         # Fuzzy match using SequenceMatcher
         best_ratio = 0.0
@@ -674,12 +456,7 @@ class UpdateMcpServerTool(FunctionTool):
         new_text = (
             config_text[:best_start] + replacement_content + config_text[best_end:]
         )
-        try:
-            new_config = json.loads(new_text)
-        except json.JSONDecodeError as e:
-            return f"替换后 JSON 格式无效: {e}", None
-
-        return new_config, {"match_ratio": match_pct}
+        return parsed(new_text, match_pct)
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +465,7 @@ class UpdateMcpServerTool(FunctionTool):
 
 
 @dataclass
-class RemoveMcpServerTool(FunctionTool):
+class RemoveMcpServerTool(_McpWriteTool):
     """Remove an MCP server configuration."""
 
     name: str = "remove_mcp_server"
@@ -723,32 +500,4 @@ class RemoveMcpServerTool(FunctionTool):
             return _err(err)
         if not confirm:
             return _err("请将 confirm 参数设为 true 以确认删除操作。")
-        if err := _validate_mcp_name(server_name):
-            return err
-
-        try:
-            tool_mgr = _get_tool_mgr(context)
-            config = tool_mgr.load_mcp_config()
-
-            if server_name not in config.get("mcpServers", {}):
-                return _err(f"MCP 服务器不存在: {server_name}")
-
-            # Disable first if running
-            if server_name in tool_mgr.mcp_server_runtime_view:
-                try:
-                    await tool_mgr.disable_mcp_server(server_name, timeout=10)
-                except TimeoutError:
-                    return _err(f"禁用 MCP 服务器 {server_name} 超时，无法安全删除。")
-
-            # Remove from config
-            del config["mcpServers"][server_name]
-            if not tool_mgr.save_mcp_config(config):
-                logger.error(
-                    f"remove_mcp_server: save_mcp_config failed for {server_name}"
-                )
-                return _err("保存配置失败。")
-
-            return _ok(message=f"已移除 MCP 服务器: {server_name}。{_REFRESH_HINT}")
-        except Exception:
-            logger.exception("remove_mcp_server failed")
-            return _err("移除失败。请稍后重试。")
+        return await self._change(context, "remove", server_name)

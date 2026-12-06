@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import shlex
 import stat
 import tempfile
@@ -22,6 +21,7 @@ from astrbot.api import AstrBotConfig, logger, star
 from astrbot.api.agents import AgentPermissions
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.core.skills.skill_manager import SkillInfo, SkillManager
+from astrbot.core.star.filter.command import GreedyStr
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.session_waiter import (
     SessionController,
@@ -29,6 +29,16 @@ from astrbot.core.utils.session_waiter import (
     session_waiter,
 )
 
+from .services.mcp_management import (
+    McpAction,
+    McpManagement,
+    McpManagementError,
+    current_server,
+    get_query_manager,
+    list_server_summaries,
+    server_details,
+    valid_mcp_name,
+)
 from .services.review_language import confirmation_word
 from .services.scan_delivery import ScanDelivery
 from .services.scan_review import ScanReview
@@ -51,9 +61,7 @@ from .tools import (
     UpdateSkillFromZipTool,
 )
 from .tools.skill_tools import sync_skill_change
-from .tools.utils import mask_sensitive
 
-_MCP_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MCP_CONFIG_TIMEOUT = 60
 
 
@@ -171,6 +179,7 @@ class Main(star.Star):
         # Clamp to valid range [50, 100]
         diff_threshold = max(50, min(100, diff_threshold))
 
+        self.mcp_management = McpManagement()
         # Register LLM tools
         context.add_llm_tools(
             # Skills tools
@@ -185,14 +194,15 @@ class Main(star.Star):
             # MCP tools
             ListMcpServersTool(),
             GetMcpServerConfigTool(),
-            EnableMcpServerTool(),
-            DisableMcpServerTool(),
-            AddMcpServerTool(),
+            EnableMcpServerTool(management=self.mcp_management),
+            DisableMcpServerTool(management=self.mcp_management),
+            AddMcpServerTool(management=self.mcp_management),
             UpdateMcpServerTool(
+                management=self.mcp_management,
                 diff_mode=diff_mode,
                 diff_match_threshold=diff_threshold,
             ),
-            RemoveMcpServerTool(),
+            RemoveMcpServerTool(management=self.mcp_management),
         )
 
     @filter.on_llm_request()
@@ -797,242 +807,107 @@ class Main(star.Star):
     def mcp_group(self) -> None:
         """MCP 服务器管理命令组"""
 
+    @staticmethod
+    def _mcp_status_text(server: dict) -> str:
+        switch = "已启用" if server["active"] else "已禁用"
+        runtime = "运行中" if server["status"] == "running" else "未运行"
+        return f"配置{switch}，{runtime}，传输方式: {server['transport']}"
+
     @mcp_group.command("ls")
     async def mcp_ls(self, event: AstrMessageEvent) -> None:
         """列出所有 MCP 服务器"""
-        tool_mgr = self.context.get_llm_tool_manager()
-        config = tool_mgr.load_mcp_config()
-        runtime = tool_mgr.mcp_server_runtime_view
-
+        try:
+            servers = list_server_summaries(get_query_manager(self.context))
+        except McpManagementError as exc:
+            event.set_result(event.plain_result(f"[失败] {exc}"))
+            return
         lines = ["MCP 服务器列表:\n"]
-        for name, cfg in config.get("mcpServers", {}).items():
-            if not isinstance(cfg, dict):
-                continue
-            active = cfg.get("active", False)
-            if active and name in runtime:
-                status = "[运行中]"
-            elif active:
-                status = "[已启用]"
-            else:
-                status = "[已禁用]"
-            lines.append(f"  {status} {name}")
-
-        if not config.get("mcpServers"):
+        for server in servers:
+            lines.append(f"  {server['name']}: {self._mcp_status_text(server)}")
+        if not servers:
             lines.append("  暂无 MCP 服务器")
 
         event.set_result(MessageEventResult().message("\n".join(lines)).use_t2i(False))
 
+    async def _mcp_change(
+        self,
+        action: McpAction,
+        name: str,
+        config: dict | None = None,
+        *,
+        expected: dict | None = None,
+    ) -> str:
+        try:
+            message = await self.mcp_management.change(
+                self.context.get_llm_tool_manager(),
+                action,
+                name,
+                config,
+                expected=expected,
+            )
+        except McpManagementError as exc:
+            return f"[失败] {exc}"
+        return f"[成功] {message}\n提示: 下一次对话生效"
+
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mcp_group.command("on")
-    async def mcp_on(self, event: AstrMessageEvent, name: str = "") -> None:
+    async def mcp_on(self, event: AstrMessageEvent, name: GreedyStr) -> None:
         """启用 MCP 服务器"""
         if not name:
             event.set_result(MessageEventResult().message("用法: /mcp on <名称>"))
             return
-        if not _MCP_NAME_RE.fullmatch(name):
-            event.set_result(MessageEventResult().message(f"[失败] 无效名称: {name}"))
-            return
-        try:
-            tool_mgr = self.context.get_llm_tool_manager()
-            config = tool_mgr.load_mcp_config()
-            servers = config.get("mcpServers", {})
-            if name not in servers:
-                event.set_result(
-                    MessageEventResult().message(f"[失败] MCP 服务器不存在: {name}")
-                )
-                return
-
-            server_config = servers[name]
-
-            # Connect first, then persist on success
-            await tool_mgr.enable_mcp_server(name, server_config, timeout=30)
-
-            server_config["active"] = True
-            config["mcpServers"][name] = server_config
-            if not tool_mgr.save_mcp_config(config):
-                logger.error(f"mcp_on: save_mcp_config failed for {name}")
-                event.set_result(
-                    MessageEventResult().message(
-                        f"[警告] 已启用 MCP: {name}，但保存配置失败，重启后需要手动执行 /mcp on {name}"
-                    )
-                )
-                return
-
-            event.set_result(
-                MessageEventResult().message(
-                    f"[成功] 已启用 MCP: {name}\n提示: 下一次对话生效"
-                )
-            )
-        except TimeoutError:
-            event.set_result(
-                MessageEventResult().message(f"[失败] 启用 MCP 服务器 {name} 超时")
-            )
-        except Exception:
-            logger.exception(f"mcp_on failed for {name}")
-            event.set_result(
-                MessageEventResult().message("[失败] 启用失败，请查看日志")
-            )
+        event.set_result(event.plain_result(await self._mcp_change("enable", name)))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mcp_group.command("off")
-    async def mcp_off(self, event: AstrMessageEvent, name: str = "") -> None:
+    async def mcp_off(self, event: AstrMessageEvent, name: GreedyStr) -> None:
         """禁用 MCP 服务器"""
         if not name:
             event.set_result(MessageEventResult().message("用法: /mcp off <名称>"))
             return
-        if not _MCP_NAME_RE.fullmatch(name):
-            event.set_result(MessageEventResult().message(f"[失败] 无效名称: {name}"))
-            return
-        try:
-            tool_mgr = self.context.get_llm_tool_manager()
-            config = tool_mgr.load_mcp_config()
-            servers = config.get("mcpServers", {})
-            if name not in servers:
-                event.set_result(
-                    MessageEventResult().message(f"[失败] MCP 服务器不存在: {name}")
-                )
-                return
-
-            # Stop runtime first, then persist on success
-            if name in tool_mgr.mcp_server_runtime_view:
-                await tool_mgr.disable_mcp_server(name, timeout=10)
-
-            servers[name]["active"] = False
-            if not tool_mgr.save_mcp_config(config):
-                logger.error(f"mcp_off: save_mcp_config failed for {name}")
-                event.set_result(
-                    MessageEventResult().message(
-                        f"[警告] 已禁用 MCP: {name}，但保存配置失败，重启后需要手动执行 /mcp off {name}"
-                    )
-                )
-                return
-
-            event.set_result(
-                MessageEventResult().message(
-                    f"[成功] 已禁用 MCP: {name}\n提示: 下一次对话生效"
-                )
-            )
-        except TimeoutError:
-            event.set_result(
-                MessageEventResult().message(f"[失败] 禁用 MCP 服务器 {name} 超时")
-            )
-        except Exception:
-            logger.exception(f"mcp_off failed for {name}")
-            event.set_result(
-                MessageEventResult().message("[失败] 禁用失败，请查看日志")
-            )
+        event.set_result(event.plain_result(await self._mcp_change("disable", name)))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mcp_group.command("del")
-    async def mcp_del(self, event: AstrMessageEvent, name: str = "") -> None:
+    async def mcp_del(self, event: AstrMessageEvent, name: GreedyStr) -> None:
         """删除 MCP 服务器"""
         if not name:
             event.set_result(MessageEventResult().message("用法: /mcp del <名称>"))
             return
-        if not _MCP_NAME_RE.fullmatch(name):
-            event.set_result(MessageEventResult().message(f"[失败] 无效名称: {name}"))
-            return
-        try:
-            tool_mgr = self.context.get_llm_tool_manager()
-            config = tool_mgr.load_mcp_config()
-
-            if name not in config.get("mcpServers", {}):
-                event.set_result(
-                    MessageEventResult().message(f"[失败] MCP 服务器不存在: {name}")
-                )
-                return
-
-            # Disable first if running
-            if name in tool_mgr.mcp_server_runtime_view:
-                await tool_mgr.disable_mcp_server(name, timeout=10)
-
-            del config["mcpServers"][name]
-            if not tool_mgr.save_mcp_config(config):
-                logger.error(f"mcp_del: save_mcp_config failed for {name}")
-                event.set_result(
-                    MessageEventResult().message(
-                        f"[警告] 已从运行时移除 MCP: {name}，但保存配置失败"
-                    )
-                )
-                return
-
-            event.set_result(MessageEventResult().message(f"[成功] 已删除 MCP: {name}"))
-        except Exception:
-            logger.exception(f"mcp_del failed for {name}")
-            event.set_result(
-                MessageEventResult().message("[失败] 删除失败，请查看日志")
-            )
+        event.set_result(event.plain_result(await self._mcp_change("remove", name)))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mcp_group.command("config")
-    async def mcp_config(self, event: AstrMessageEvent, name: str = "") -> None:
+    async def mcp_config(self, event: AstrMessageEvent, name: GreedyStr) -> None:
         """查看 MCP 服务器详细配置"""
         if not name:
             event.set_result(MessageEventResult().message("用法: /mcp config <名称>"))
             return
-        if not _MCP_NAME_RE.fullmatch(name):
-            event.set_result(MessageEventResult().message(f"[失败] 无效名称: {name}"))
-            return
-
-        tool_mgr = self.context.get_llm_tool_manager()
-        config = tool_mgr.load_mcp_config()
-        servers = config.get("mcpServers", {})
-
-        if name not in servers:
+        if not valid_mcp_name(name):
             event.set_result(
-                MessageEventResult().message(f"[失败] MCP 服务器不存在: {name}")
+                event.plain_result("[失败] MCP 名称必须是非空的可显示文本。")
             )
             return
 
-        server_config = servers[name]
-        runtime = tool_mgr.mcp_server_runtime_view
-        active = server_config.get("active", False)
-        is_running = name in runtime
+        try:
+            server = server_details(get_query_manager(self.context), name)
+        except McpManagementError as exc:
+            event.set_result(event.plain_result(f"[失败] {exc}"))
+            return
 
-        lines = [f"MCP 服务器配置: {name}\n"]
-
-        if is_running:
-            status = "[运行中]"
-        elif active:
-            status = "[已启用]"
-        else:
-            status = "[已禁用]"
-        lines.append(f"状态: {status}\n")
-
-        # Config details
-        lines.append("配置:")
-        if "command" in server_config:
-            lines.append("  类型: stdio")
-            lines.append(f"  命令: {server_config['command']}")
-            if "args" in server_config:
-                lines.append(f"  参数: {' '.join(server_config['args'])}")
-            if "env" in server_config:
-                env_keys = list(server_config["env"].keys())
-                lines.append(f"  环境变量: {', '.join(env_keys)} (已隐藏值)")
-        elif "url" in server_config:
-            transport = server_config.get("transport", "sse")
-            lines.append(f"  类型: {transport}")
-            lines.append(f"  URL: {server_config['url']}")
-            if "headers" in server_config:
-                header_keys = list(server_config["headers"].keys())
-                lines.append(f"  Headers: {', '.join(header_keys)} (已隐藏值)")
-
-        # Running tools
-        if is_running:
-            rt = runtime[name]
-            tools = [t.name for t in rt.client.tools]
-            if tools:
-                lines.append(f"\n可用工具 ({len(tools)} 个):")
-                for t in tools[:10]:
-                    lines.append(f"  • {t}")
-                if len(tools) > 10:
-                    lines.append(f"  ... 还有 {len(tools) - 10} 个工具")
-
-        # Masked full config
-        masked = mask_sensitive(server_config)
-        config_display = json.dumps(masked, ensure_ascii=False, indent=2)
-        lines.append("\n完整配置 (已隐藏敏感信息):")
-        lines.append(f"```json\n{config_display}\n```")
+        lines = [
+            f"MCP 服务器配置: {name}",
+            self._mcp_status_text(server),
+            "服务器工具原名: " + ("、".join(server["tools"]) or "无"),
+            "宿主已注册的工具（原名 → 模型工具名）:",
+        ]
+        for tool in server["model_tools"]:
+            lines.append(f"  {tool['raw_name']} → {tool['model_name']}")
+        if not server["model_tools"]:
+            lines.append("  无")
+        lines.append("当前人格可以调用哪些工具，以本次请求的工具集为准。")
+        config = json.dumps(server["config"], ensure_ascii=False, indent=2)
+        lines.append(f"\n配置（已脱敏）:\n```json\n{config}\n```")
 
         event.set_result(MessageEventResult().message("\n".join(lines)).use_t2i(False))
 
@@ -1088,15 +963,17 @@ class Main(star.Star):
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mcp_group.command("add")
-    async def mcp_add(self, event: AstrMessageEvent, name: str = "") -> None:
+    async def mcp_add(self, event: AstrMessageEvent, name: GreedyStr) -> None:
         """交互式添加 MCP 服务器"""
         if not name:
             event.set_result(
                 MessageEventResult().message("用法: /mcp add <服务器名称>")
             )
             return
-        if not _MCP_NAME_RE.fullmatch(name):
-            event.set_result(MessageEventResult().message(f"[失败] 无效名称: {name}"))
+        if not valid_mcp_name(name):
+            event.set_result(
+                event.plain_result("[失败] MCP 名称必须是非空的可显示文本。")
+            )
             return
 
         help_text = (
@@ -1116,71 +993,32 @@ class Main(star.Star):
             )
             if server_config is None:
                 return
-            tool_mgr = self.context.get_llm_tool_manager()
-
-            # Test connection
-            try:
-                await event.send(event.plain_result("正在测试连接..."))
-                await tool_mgr.test_mcp_server_connection(server_config)
-            except Exception:
-                logger.exception("mcp_add connection test failed")
-                await event.send(
-                    event.plain_result("[失败] 连接测试失败，请检查配置或查看日志")
-                )
-                return
-
-            # Save and enable
-            server_config["active"] = True
-            config = tool_mgr.load_mcp_config()
-            config.setdefault("mcpServers", {})[name] = server_config
-            if not tool_mgr.save_mcp_config(config):
-                logger.error(f"mcp_add: save_mcp_config failed for {name}")
-                await event.send(event.plain_result("[失败] 保存配置失败"))
-                return
-
-            try:
-                await tool_mgr.enable_mcp_server(name, server_config, timeout=30)
-                await event.send(
-                    event.plain_result(
-                        f"[成功] MCP 服务器 '{name}' 添加成功！\n"
-                        "提示: 新工具将在下一次对话生效"
-                    )
-                )
-            except Exception:
-                # Rollback: remove the saved config entry
-                logger.exception(f"mcp_add: enable failed for {name}")
-                try:
-                    rollback_config = tool_mgr.load_mcp_config()
-                    rollback_config.get("mcpServers", {}).pop(name, None)
-                    if not tool_mgr.save_mcp_config(rollback_config):
-                        logger.error(f"mcp_add: rollback save also failed for {name}")
-                except Exception:
-                    logger.warning("MCP recovery failed", exc_info=True)
-                await event.send(
-                    event.plain_result("[失败] 启用失败，已回滚配置，请查看日志")
-                )
+            await event.send(event.plain_result("正在测试连接..."))
+            message = await self._mcp_change("add", name, server_config)
+            await event.send(event.plain_result(message))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @mcp_group.command("update")
-    async def mcp_update(self, event: AstrMessageEvent, name: str = "") -> None:
+    async def mcp_update(self, event: AstrMessageEvent, name: GreedyStr) -> None:
         """交互式更新 MCP 服务器配置"""
         if not name:
             event.set_result(MessageEventResult().message("用法: /mcp update <名称>"))
             return
-        if not _MCP_NAME_RE.fullmatch(name):
-            event.set_result(MessageEventResult().message(f"[失败] 无效名称: {name}"))
+        if not valid_mcp_name(name):
+            event.set_result(
+                event.plain_result("[失败] MCP 名称必须是非空的可显示文本。")
+            )
             return
 
         async with self._management_session(event) as session_filter:
             if session_filter is None:
                 return
             tool_mgr = self.context.get_llm_tool_manager()
-            config = tool_mgr.load_mcp_config()
-            servers = config.get("mcpServers", {})
-            if name not in servers:
-                await event.send(event.plain_result(f"[失败] MCP 服务器不存在: {name}"))
+            try:
+                current_config = current_server(tool_mgr, name)
+            except McpManagementError as exc:
+                await event.send(event.plain_result(f"[失败] {exc}"))
                 return
-            current_config = servers[name]
             prompt = (
                 f"更新 MCP 服务器: {name}\n"
                 f"请在 {_MCP_CONFIG_TIMEOUT} 秒内回复新的 JSON 配置，或发送「取消」。"
@@ -1190,86 +1028,8 @@ class Main(star.Star):
             if new_config is None:
                 return
 
-            # Preserve active if not specified
-            if "active" not in new_config:
-                new_config["active"] = current_config.get("active", True)
-
-            # Test connection
-            try:
-                await event.send(event.plain_result("正在测试新配置..."))
-                await tool_mgr.test_mcp_server_connection(new_config)
-            except Exception:
-                logger.exception("mcp_update connection test failed")
-                await event.send(
-                    event.plain_result("[失败] 连接测试失败，请检查配置或查看日志")
-                )
-                return
-
-            # Disable old if running
-            was_active = current_config.get("active", True)
-            was_running = name in tool_mgr.mcp_server_runtime_view
-            if was_active:
-                try:
-                    await tool_mgr.disable_mcp_server(name)
-                except Exception:
-                    logger.warning("MCP recovery failed", exc_info=True)
-
-            # Save new config
-            config["mcpServers"][name] = new_config
-            if not tool_mgr.save_mcp_config(config):
-                # Rollback: restore old config
-                config["mcpServers"][name] = current_config
-                if not tool_mgr.save_mcp_config(config):
-                    logger.error(f"mcp_update: rollback save also failed for {name}")
-                    await event.send(
-                        event.plain_result(
-                            "[失败] 保存配置失败，且回滚也未成功，请手动检查配置文件"
-                        )
-                    )
-                    return
-                if was_running:
-                    try:
-                        await tool_mgr.enable_mcp_server(
-                            name, current_config, timeout=30
-                        )
-                    except Exception:
-                        logger.warning("MCP recovery failed", exc_info=True)
-                await event.send(event.plain_result("[失败] 保存配置失败，已回滚"))
-                return
-
-            # Re-enable if active
-            if new_config.get("active", True):
-                try:
-                    await tool_mgr.enable_mcp_server(name, new_config, timeout=30)
-                except Exception:
-                    # Rollback: restore old config and re-enable
-                    logger.exception(f"mcp_update: enable failed for {name}")
-                    config["mcpServers"][name] = current_config
-                    if not tool_mgr.save_mcp_config(config):
-                        logger.error(f"mcp_update: rollback save failed for {name}")
-                        await event.send(
-                            event.plain_result(
-                                "[失败] 启用新配置失败，且回滚也未成功，请手动检查配置文件"
-                            )
-                        )
-                        return
-                    if was_running:
-                        try:
-                            await tool_mgr.enable_mcp_server(
-                                name, current_config, timeout=30
-                            )
-                        except Exception:
-                            logger.warning("MCP recovery failed", exc_info=True)
-                    await event.send(
-                        event.plain_result(
-                            "[失败] 启用新配置失败，已回滚旧配置，请查看日志"
-                        )
-                    )
-                    return
-
-            await event.send(
-                event.plain_result(
-                    f"[成功] MCP 服务器 '{name}' 更新成功！\n"
-                    "提示: 变更将在下一次对话生效"
-                )
+            await event.send(event.plain_result("正在测试新配置..."))
+            message = await self._mcp_change(
+                "update", name, new_config, expected=current_config
             )
+            await event.send(event.plain_result(message))

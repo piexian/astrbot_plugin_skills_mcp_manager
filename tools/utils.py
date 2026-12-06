@@ -37,49 +37,26 @@ def admin_permission_error(context: ContextWrapper[AstrAgentContext]) -> str | N
 
 
 def mask_sensitive(config: dict) -> dict:
-    """Mask sensitive values in config dict for safe display.
+    """Return a display copy without credentials, endpoints or launch arguments."""
 
-    Recursively processes nested dicts and lists, masking values whose
-    parent key matches any entry in SENSITIVE_KEYS.
+    def redact(value: Any) -> Any:
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                label = key.casefold().replace("-", "_")
+                if (
+                    label in {"args", "headers", "env"}
+                    or label.endswith("url")
+                    or any(part in label for part in SENSITIVE_KEYS)
+                ):
+                    result[key] = "***"
+                else:
+                    result[key] = redact(item)
+            return result
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, str) and "://" in value:
+            return "***"
+        return value
 
-    For collections (lists/dicts) under a sensitive key, the entire
-    collection is masked rather than exposing nested structure.
-    """
-
-    def _mask_str(v: Any) -> Any:
-        if isinstance(v, str) and len(v) > 4:
-            return v[:2] + "***" + v[-2:]
-        return "***"
-
-    def _is_sensitive_key(k: str) -> bool:
-        lower = k.lower()
-        return any(s in lower for s in SENSITIVE_KEYS)
-
-    def _process_value(k: str, v: Any) -> Any:
-        if _is_sensitive_key(k):
-            # Entire value under a sensitive key is masked, including
-            # nested dicts/lists, so no internal fields are exposed.
-            return _mask_str(v)
-        if isinstance(v, dict):
-            return _process(v)
-        if isinstance(v, list):
-            return _process_list(v)
-        return v
-
-    def _process(d: dict) -> dict:
-        return {k: _process_value(k, v) for k, v in d.items()}
-
-    def _process_list(lst: list) -> list:
-        return [
-            _process(item)
-            if isinstance(item, dict)
-            else _process_list(item)
-            if isinstance(item, list)
-            else item
-            for item in lst
-        ]
-
-    if not isinstance(config, dict):
-        return config
-
-    return _process(config)
+    return redact(config)

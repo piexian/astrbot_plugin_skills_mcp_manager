@@ -12,9 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from .mcp_fixture import STDIO_CONFIG, STDIO_ENV
 from .support import PACKAGE
-
-CONFIG = {"command": "local-catalog", "args": ["--offline"]}
 
 
 def chat_event(text="", *, sender="alice", room="group-a", role="admin"):
@@ -58,7 +57,8 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
         from astrbot.core.provider.func_tool_manager import FunctionToolManager
 
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, {"ASTRBOT_ROOT": str(self.root)}))
+        env = {"ASTRBOT_ROOT": str(self.root), **STDIO_ENV}
+        self.enterContext(patch.dict(os.environ, env))
         (self.root / "data" / "temp").mkdir(parents=True)
 
         self.stage = ProcessStage()
@@ -79,9 +79,12 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Path(self.mcp.mcp_config_path).parent, self.root / "data")
         self.assertTrue(self.mcp.save_mcp_config(self.initial))
         self.mcp.save_mcp_config = Mock(wraps=self.mcp.save_mcp_config)
-        self.mcp.test_mcp_server_connection = AsyncMock()
-        self.mcp.enable_mcp_server = AsyncMock()
-        self.mcp.disable_mcp_server = AsyncMock()
+        self.addAsyncCleanup(self.mcp.disable_mcp_server)
+        self.mcp.test_mcp_server_connection = AsyncMock(
+            wraps=self.mcp.test_mcp_server_connection
+        )
+        self.mcp.enable_mcp_server = AsyncMock(wraps=self.mcp.enable_mcp_server)
+        self.mcp.disable_mcp_server = AsyncMock(wraps=self.mcp.disable_mcp_server)
         self.context = SimpleNamespace(
             add_llm_tools=Mock(),
             get_llm_tool_manager=lambda: self.mcp,
@@ -183,7 +186,8 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
 
         config = json.loads(await get_config.call(admin, server_name="catalog"))
         self.assertEqual(
-            config["data"]["config"], self.initial["mcpServers"]["catalog"]
+            config["data"]["config"],
+            {**self.initial["mcpServers"]["catalog"], "args": "***"},
         )
         result = json.loads(
             await delete.call(admin, skill_name=guide.parent.name, confirm=True)
@@ -245,7 +249,7 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
             load.assert_not_called()
         self.assert_no_mcp_changes()
 
-    async def test_only_explicit_config_query_shows_existing_values(self):
+    async def test_update_prompt_omits_values_and_config_query_redacts_them(self):
         update = self.plugin.mcp_update
         for name, value in (
             ("catalog", "--format"),
@@ -263,8 +267,174 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(task, 2)
                 query = chat_event()
                 await self.plugin.mcp_config(query, name)
-                self.assertIn(value, query.get_result().get_plain_text())
+                details = query.get_result().get_plain_text()
+                self.assertIn("***", details)
+                self.assertNotIn(value, details)
         self.assert_no_mcp_changes()
+
+    async def test_four_mcp_queries_expose_only_their_display_fields(self):
+        url = (
+            "https://fixture-private-user:fixture-private-pass@fixture-private.invalid/"
+            "fixture-private-path?key=fixture-private-query#fixture-private-fragment"
+        )
+        auto = {
+            "url": url,
+            "command": "local-launcher",
+            "args": ["--value", "fixture-private-arg"],
+            "env": {"COLOR": "fixture-private-env"},
+            "headers": {"X-Route": "fixture-private-header"},
+            "metadata": [[{"api-key": "fixture-private-key", "note": "See " + url}]],
+        }
+        doc = {
+            "mcpServers": {
+                "auto": auto,
+                "typed": {"url": url, "type": "streamable_http"},
+                "both": {"url": url, "transport": "sse", "type": "streamable_http"},
+                "stdio": {"command": "local-launcher", "type": "sse", "active": False},
+                "wrapped": {"mcpServers": {"remote": {"url": url, "type": "sse"}}},
+            }
+        }
+        self.assertTrue(self.mcp.save_mcp_config(doc))
+        path = Path(self.mcp.mcp_config_path)
+        before = path.read_bytes()
+
+        public = chat_event(role="member")
+        listed = await self.tools["list_mcp_servers"].call(self.tool_context(public))
+        await self.plugin.mcp_ls(public)
+        ls = public.get_result().get_plain_text()
+        rows = json.loads(listed)["data"]["servers"]
+        self.assertEqual(
+            {row["name"]: row["transport"] for row in rows},
+            {
+                "auto": "auto",
+                "typed": "streamable_http",
+                "both": "sse",
+                "stdio": "stdio",
+                "wrapped": "sse",
+            },
+        )
+        for row in rows:
+            self.assertNotIn("config", row)
+            self.assertEqual(row["tools"], [])
+            self.assertEqual(row["model_tools"], [])
+            enabled = row["name"] != "stdio"
+            self.assertIs(row["active"], enabled)
+            self.assertEqual(row["status"], "enabled" if enabled else "disabled")
+        self.assertIn("auto: 配置已启用，未运行", ls)
+        self.assertNotIn("local-launcher", listed + ls)
+
+        admin = chat_event()
+        details = await self.tools["get_mcp_server_config"].call(
+            self.tool_context(admin), server_name="auto"
+        )
+        await self.plugin.mcp_config(admin, "auto")
+        text = admin.get_result().get_plain_text()
+        self.assertNotIn("fixture-private", listed + ls + details + text)
+        masked = json.loads(details)["data"]["config"]
+        for field in ("url", "args", "env", "headers"):
+            self.assertEqual(masked[field], "***")
+        self.assertEqual(masked["metadata"], [[{"api-key": "***", "note": "***"}]])
+        self.assertEqual(masked["command"], "local-launcher")
+        displayed = text.split("```json\n", 1)[1].split("\n```", 1)[0]
+        self.assertEqual(json.loads(displayed), masked)
+        self.assertEqual(path.read_bytes(), before)
+        self.mcp.test_mcp_server_connection.assert_not_awaited()
+
+    async def test_registered_mcp_tool_names_come_from_the_running_host(self):
+        from astrbot.core import resource_settings
+        from astrbot.core.agent.mcp_client import MCPTool
+        from astrbot.core.db.sqlite import SQLiteDatabase
+        from astrbot.core.star.filter.command import CommandFilter
+        from astrbot.core.star.star_handler import star_handlers_registry
+        from astrbot.core.utils.shared_preferences import SharedPreferences
+
+        db = SQLiteDatabase(str(self.root / "mcp-settings.db"))
+        self.addAsyncCleanup(db.engine.dispose)
+        await db.initialize()
+        prefs = SharedPreferences(db)
+        self.addAsyncCleanup(prefs.close)
+        self.enterContext(patch.object(resource_settings, "sp", prefs))
+        name = "目录 服务"
+        config = {
+            **STDIO_CONFIG,
+            "args": [*STDIO_CONFIG["args"], "--catalog"],
+            "active": False,
+        }
+        doc = self.mcp.load_mcp_config()
+        doc["mcpServers"][name] = config
+        self.assertTrue(self.mcp.save_mcp_config(doc))
+        await self.mcp.enable_mcp_server(name, config, timeout=30)
+        (tool,) = [
+            tool
+            for tool in self.mcp.func_list
+            if isinstance(tool, MCPTool) and tool.mcp_server_name == name
+        ]
+        raw = tool.mcp_tool.name
+        self.assertEqual(raw, "catalog.read")
+        self.assertNotIn(raw, tool.name)
+        self.assertTrue(await self.mcp.deactivate_llm_tool_async(tool.name))
+        self.assertFalse(tool.active)
+
+        admin = chat_event(f"mcp config {name}")
+        lookup = self.tools["get_mcp_server_config"].call
+        context = self.tool_context(admin)
+        public = chat_event(role="member")
+        listed = await self.tools["list_mcp_servers"].call(self.tool_context(public))
+        rows = {row["name"]: row for row in json.loads(listed)["data"]["servers"]}
+        self.assertEqual(rows["manual"]["model_tools"], [])
+        self.assertEqual(
+            rows[name]["model_tools"], [{"raw_name": raw, "model_name": tool.name}]
+        )
+        self.assertEqual(rows[name]["tools"], [raw])
+        self.assertFalse(rows[name]["active"])
+        self.assertEqual(rows[name]["status"], "running")
+        details = json.loads(await lookup(context, server_name=name))["data"]
+        self.assertEqual(details.pop("config"), {**config, "args": "***"})
+        self.assertEqual(details, rows[name])
+        await self.plugin.mcp_ls(public)
+        ls = public.get_result().get_plain_text()
+        self.assertIn(f"{name}: 配置已禁用，运行中", ls)
+
+        handlers = star_handlers_registry.get_handlers_by_module_name(
+            self.main.__name__
+        )
+        command = next(h for h in handlers if h.handler_name == "mcp_config")
+        parser = next(f for f in command.event_filters if isinstance(f, CommandFilter))
+        admin.is_at_or_wake_command = True
+        self.assertTrue(parser.filter(admin, {}))
+        await self.plugin.mcp_config(admin, **admin.get_extra("parsed_params"))
+        text = admin.get_result().get_plain_text()
+        self.assertIn(f"{raw} → {tool.name}", text)
+        self.assertIn("本次请求", text)
+        self.assertNotIn("--catalog", text)
+
+        await self.mcp.disable_mcp_server(name)
+        stopped = json.loads(await lookup(context, server_name=name))["data"]
+        self.assertEqual(stopped["status"], "disabled")
+        self.assertEqual(stopped["tools"], [])
+        self.assertEqual(stopped["model_tools"], [])
+
+    async def test_mcp_query_failures_do_not_return_host_exception_text(self):
+        with patch.object(
+            self.context, "get_llm_tool_manager", side_effect=OSError("fixture-private")
+        ):
+            for command, args in (
+                (self.plugin.mcp_ls, ()),
+                (self.plugin.mcp_config, ("catalog",)),
+            ):
+                event = chat_event()
+                await command(event, *args)
+                text = event.get_result().get_plain_text()
+                self.assertIn("[失败]", text)
+                self.assertNotIn("fixture-private", text)
+            for tool, args in (
+                ("list_mcp_servers", {}),
+                ("get_mcp_server_config", {"server_name": "catalog"}),
+            ):
+                context = self.tool_context(chat_event())
+                result = json.loads(await self.tools[tool].call(context, **args))
+                self.assertFalse(result["ok"])
+                self.assertNotIn("fixture-private", result["error"])
 
     async def test_mcp_commands_ignore_other_chats_and_users_and_recheck_reply(self):
         for command, name in (
@@ -278,7 +448,7 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
                     controller = waiter.session_controller
                     timer = controller.current_event
                     for other in (
-                        chat_event(json.dumps(CONFIG), sender="bob"),
+                        chat_event(json.dumps(STDIO_CONFIG), sender="bob"),
                         chat_event("取消", room="group-b"),
                         chat_event("取消", sender=""),
                     ):
@@ -287,7 +457,7 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
                         other.send.assert_not_awaited()
                         self.assertIs(controller.current_event, timer)
                         self.assertFalse(controller.future.done())
-                    reply = chat_event(json.dumps(CONFIG))
+                    reply = chat_event(json.dumps(STDIO_CONFIG))
                     reply.set_extra("_api_key_allow_admin_role", False)
                     await self.dispatch(reply)
                     await asyncio.wait_for(task, 2)
@@ -309,24 +479,98 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
                     await self.dispatch(invalid)
                     self.assertIn("重新发送", sent_text(invalid))
                     self.assertIsNot(waiter.session_controller.current_event, timer)
-                    reply = chat_event(json.dumps(CONFIG))
+                    reply = chat_event(json.dumps(STDIO_CONFIG))
                     await self.dispatch(reply)
                     self.assertTrue(reply.is_stopped())
                     self.assertTrue(waiter.session_controller.future.done())
                     self.assertFalse(receipt.done())
                     receipt.set_result(None)
-                    await asyncio.wait_for(task, 2)
+                    await asyncio.wait_for(task, 60)
                     reply.send.assert_not_awaited()
                     progress = origin.send.await_args_list[-2].args[0].get_plain_text()
                     self.assertIn("正在测试", progress)
                     self.assertIn("[成功]", sent_text(origin))
                 saved = self.mcp.load_mcp_config()["mcpServers"][name]
-                self.assertEqual(saved, CONFIG | {"active": active})
+                self.assertEqual(saved, STDIO_CONFIG | {"active": active})
         self.assertEqual(self.mcp.test_mcp_server_connection.await_count, 2)
+
+    async def test_waiting_update_preserves_other_admin_changes(self):
+        for removed in ("manual", "catalog"):
+            with self.subTest(removed=removed):
+                self.assertTrue(self.mcp.save_mcp_config(self.initial))
+                origin = chat_event()
+                pending = self.waiting(self.plugin.mcp_update, origin, "catalog")
+                async with pending as (task, _):
+                    bob = self.tool_context(chat_event(sender="bob"))
+                    result = await self.tools["remove_mcp_server"].call(
+                        bob, server_name=removed, confirm=True
+                    )
+                    self.assertTrue(json.loads(result)["ok"])
+                    self.mcp.test_mcp_server_connection.reset_mock()
+                    reply = chat_event(json.dumps(STDIO_CONFIG))
+                    await self.dispatch(reply)
+                    await asyncio.wait_for(task, 60)
+                reply.send.assert_not_awaited()
+                servers = self.mcp.load_mcp_config()["mcpServers"]
+                self.assertNotIn(removed, servers)
+                if removed == "catalog":
+                    self.assertIn("重新提交", sent_text(origin))
+                    self.mcp.test_mcp_server_connection.assert_not_awaited()
+                else:
+                    self.assertIn("[成功]", sent_text(origin))
+                    self.assertEqual(
+                        servers["catalog"], {**STDIO_CONFIG, "active": False}
+                    )
+
+    async def test_diff_rejects_non_object_without_echoing_its_value(self):
+        tool = self.main.UpdateMcpServerTool(diff_mode=True)
+        old = self.initial["mcpServers"]["catalog"]
+        for replacement in ('"fixture-private-value"', "[]", "null", "{}"):
+            with self.subTest(replacement=replacement):
+                result = json.loads(
+                    await tool.call(
+                        self.tool_context(chat_event()),
+                        server_name="catalog",
+                        target_content=json.dumps(old, ensure_ascii=False, indent=2),
+                        replacement_content=replacement,
+                    )
+                )
+                self.assertFalse(result["ok"])
+                self.assertNotIn("fixture-private-value", result["error"])
+        self.assert_no_mcp_changes()
+
+    async def test_diff_does_not_overwrite_a_change_during_the_probe(self):
+        probe = self.mcp.test_mcp_server_connection
+        newer = {**STDIO_CONFIG, "active": False, "args": ["newer.py"]}
+
+        async def probe_then_edit(config):
+            tools = await probe(config)
+            doc = self.mcp.load_mcp_config()
+            doc["mcpServers"]["catalog"] = newer
+            self.assertTrue(self.mcp.save_mcp_config(doc))
+            return tools
+
+        tool = self.main.UpdateMcpServerTool(
+            management=self.plugin.mcp_management, diff_mode=True
+        )
+        old = self.initial["mcpServers"]["catalog"]
+        with patch.object(self.mcp, "test_mcp_server_connection", probe_then_edit):
+            result = json.loads(
+                await tool.call(
+                    self.tool_context(chat_event()),
+                    server_name="catalog",
+                    target_content=json.dumps(old, indent=2),
+                    replacement_content=json.dumps(STDIO_CONFIG),
+                )
+            )
+        self.assertFalse(result["ok"])
+        self.assertIn("重新提交", result["error"])
+        self.mcp.enable_mcp_server.assert_not_awaited()
+        self.assertEqual(self.mcp.load_mcp_config()["mcpServers"]["catalog"], newer)
 
     async def test_connection_failure_is_reported_to_the_original_command(self):
         origin = chat_event()
-        reply = chat_event(json.dumps(CONFIG))
+        reply = chat_event(json.dumps(STDIO_CONFIG))
         self.mcp.test_mcp_server_connection.side_effect = OSError("local test failed")
         async with self.waiting(self.plugin.mcp_update, origin, "catalog") as (task, _):
             with self.assertLogs("astrbot", level="ERROR"):
@@ -364,7 +608,7 @@ class ManagementPermissionTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.object(self.main, "_MCP_CONFIG_TIMEOUT", 0.25):
             async with pending as (task, _):
-                reply = chat_event(json.dumps(CONFIG))
+                reply = chat_event(json.dumps(STDIO_CONFIG))
                 await self.dispatch(reply)
                 self.assertTrue(reply.is_stopped())
                 async with asyncio.timeout(2):
